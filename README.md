@@ -2,7 +2,7 @@
 
 A high-performance, offline-first 3D visualization and simulation suite combining **astrodynamical gravitational potential fields** and **tactical sci-fi spacecraft force field VFX**.
 
-Runs 100% procedurally in modern web browsers with **zero external datasets, models, or network dependencies**.
+Runs entirely in modern web browsers with **no network dependencies**: Modes 1 and 2 are 100% procedural, and Mode 3 uses a bundled, offline star catalog (Hipparcos-derived, BSD-3).
 
 ---
 
@@ -53,6 +53,16 @@ Driven entirely by procedural GLSL shaders and real-time raycasting:
 
 ---
 
+### Mode 3: Star Tracker Simulation (Lost-in-Space Attitude Determination)
+Full spacecraft star tracker pipeline on the real sky (5,044 Hipparcos stars, $V \le 6$):
+* **Synthetic Sensor Frames**: 1024×1024 detector, pinhole optics, pixel-integrated Gaussian PSF, shot/read noise, saturation and hot pixels, shown with north/east compass and labelled stars.
+* **Centroiding**: Robust background estimation, hot-pixel suppression, blob labelling and sub-pixel centroids (median error < 0.1 px).
+* **Star Identification**: Triangle pattern matching against a k-vector style pair database with handedness check, verified against the full field (mirror fields rejected).
+* **Attitude Estimation**: Davenport q-method with outlier rejection; true vs. estimated attitude, cross-boresight / roll errors in arcseconds.
+* **3D View & Analysis**: Spacecraft with tracker FOV pyramid on the celestial sphere, identified stars highlighted, auto slew & track, and a 100-attitude Monte Carlo campaign (100 % success, ~0.5″ cross-boresight at default settings).
+
+---
+
 ## 🚀 Quick Start (Zero Setup)
 
 Because all assets and shaders are 100% procedural and local libraries are included in `libs/`, you can open the suite immediately:
@@ -81,13 +91,14 @@ Then visit `http://localhost:8000` in your web browser.
 | **Switch Modes** | Top Navigation Bar buttons |
 | **Target & Fire Torpedo** (Mode 2) | Click anywhere on the Force Field or space |
 | **Inspect Lagrange Point** (Mode 1) | Hover mouse over any $L_1 \dots L_5$ marker |
+| **Point the Star Tracker** (Mode 3) | RA / Dec / Roll sliders or target buttons; capture runs on release |
 | **Audio FX** | Toggle `Audio FX` button in top bar |
 
 ---
 
 ## 🧪 Tests
 
-The CRTBP physics core (`js/crtbp.js`) is a dependency-free module shared by the browser app and the Node test suite, which automates verification items `VER-01` .. `VER-07` (Lagrange points, gradient residuals, Jacobi-constant conservation and integrator convergence order):
+The CRTBP physics core (`js/crtbp.js`) and the star tracker core (`js/startracker.js`) are dependency-free modules shared by the browser app and the Node test suite. The suite automates verification items `VER-01` .. `VER-07` (Lagrange points, gradient residuals, Jacobi-constant conservation, integrator convergence order) and the star tracker checks (centroiding, hot-pixel rejection, q-method, lost-in-space identification accuracy, mirror rejection):
 
 ```bash
 npm test   # requires Node.js 18+
@@ -109,7 +120,9 @@ Comprehensive theoretical formulations, derivations, accuracy specifications, an
    * Physical inspiration: Plasma sheath frequencies, Lorentz deflection, and magnetospheres.
    * Mathematical GLSL formulations: Schlick's Fresnel approximation, procedural modular Voronoi hex tiling, and multi-point spherical damped wave propagation.
    * Real-time procedural Web Audio synthesis algorithms.
-3. [**System Architecture & Verification Matrix**](docs/system_architecture_and_verification_matrix.md):
+3. [**Star Tracker Simulation Specification**](docs/star_tracker_simulation_specification.md):
+   * Frames, sensor model, detection/centroiding, pair database, triangle identification, q-method attitude solution and measured accuracy.
+4. [**System Architecture & Verification Matrix**](docs/system_architecture_and_verification_matrix.md):
    * Data flow, scene graph hierarchy, and render pipeline.
    * Numerical verification test suite (`VER-01` through `VER-09`) with error residual bounds.
    * Performance benchmarks and limits of applicability.
@@ -124,13 +137,21 @@ deep_space_force_field/
 ├── docs/                       # Theoretical & engineering grounding documents
 │   ├── crtbp_mathematical_formulation_and_accuracy_specification.md
 │   ├── tactical_force_field_shader_and_vfx_specification.md
-│   └── system_architecture_and_verification_matrix.md
+│   ├── system_architecture_and_verification_matrix.md
+│   └── star_tracker_simulation_specification.md
 ├── js/
-│   └── crtbp.js                # Pure CRTBP physics core (potential, gradient, L1..L5, integrator)
+│   ├── crtbp.js                # Pure CRTBP physics core (potential, gradient, L1..L5, integrator)
+│   ├── startracker.js          # Pure star tracker core (imaging, centroiding, ID, q-method)
+│   ├── star_catalog.js         # 5,044 Hipparcos stars V <= 6 (generated, BSD-3 source data)
+│   └── mode_tracker.js         # Mode 3 scene, sensor display and controls
+├── tools/
+│   └── build_star_catalog.js   # Regenerates js/star_catalog.js from d3-celestial data
 ├── tests/
-│   └── crtbp.test.js           # Node test suite (VER-01 .. VER-07)
+│   ├── crtbp.test.js           # Node test suite (VER-01 .. VER-07)
+│   └── startracker.test.js     # Star tracker pipeline verification
 ├── package.json                # `npm test` script
 ├── libs/
+│   ├── LICENSE-d3-celestial.txt # License of the star catalog source data
 │   ├── three.min.js            # Three.js r128 3D rendering library
 │   └── OrbitControls.js        # Smooth orbital camera controls
 └── README.md                   # Engineering documentation & mathematical specification

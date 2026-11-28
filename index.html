@@ -400,6 +400,32 @@
       box-shadow: 0 0 10px currentColor;
     }
 
+    /* Star tracker sensor frame */
+    #tracker-canvas {
+      display: block;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      background: #000;
+      border: 1px solid var(--panel-border);
+      border-radius: 6px;
+      margin: 4px 0 10px 0;
+      image-rendering: pixelated;
+    }
+
+    .tracker-status {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 8px;
+      border-radius: 6px;
+      text-align: center;
+      margin-bottom: 8px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-muted);
+    }
+    .tracker-status.ok { color: var(--success); background: rgba(16, 185, 129, 0.12); }
+    .tracker-status.fail { color: var(--danger); background: rgba(239, 68, 68, 0.12); }
+
     #targeting-reticle {
       position: absolute;
       top: 50%;
@@ -438,6 +464,9 @@
   </script>
   <!-- Pure CRTBP physics core (shared with the Node test suite in tests/) -->
   <script src="js/crtbp.js"></script>
+  <!-- Star tracker core + Hipparcos-derived catalog (Mode 3) -->
+  <script src="js/star_catalog.js"></script>
+  <script src="js/startracker.js"></script>
 </head>
 <body>
 
@@ -447,10 +476,13 @@
   <!-- Top Navigation / Mode Switcher -->
   <header id="top-nav">
     <button id="tab-gravity" class="mode-tab active" onclick="switchMode('gravity')">
-      <span>🌌</span> Mode 1: Gravitational Potential Field (CRTBP)
+      <span>🌌</span> Mode 1: Gravity Field (CRTBP)
     </button>
     <button id="tab-shield" class="mode-tab" onclick="switchMode('shield')">
-      <span>🛡️</span> Mode 2: Tactical Sci-Fi Force Field (VFX)
+      <span>🛡️</span> Mode 2: Force Field (VFX)
+    </button>
+    <button id="tab-tracker" class="mode-tab" onclick="switchMode('tracker')">
+      <span>✴️</span> Mode 3: Star Tracker
     </button>
     <button id="sound-btn" class="sound-toggle" onclick="toggleSound()">
       <span id="sound-icon">🔇</span> <span id="sound-label">Audio FX</span>
@@ -572,6 +604,59 @@
       <button class="action-btn" id="btn-barrage" style="margin-top:6px;" onclick="toggleAutoBarrage()">☄️ Continuous Meteor Barrage: OFF</button>
       <button class="action-btn" style="margin-top:6px; background:rgba(239,68,68,0.15); border-color:var(--danger); color:var(--danger);" onclick="rechargeShield()">🛡️ Emergency Shield Recharge</button>
     </div>
+    <!-- Mode 3: Star Tracker Controls -->
+    <div id="tracker-controls" style="display:none;">
+      <div class="panel-title">
+        <span>Star Tracker</span>
+        <span style="font-size:10px; opacity:0.7;">LOST-IN-SPACE</span>
+      </div>
+
+      <div class="section-title">True Attitude (Boresight)</div>
+      <div class="select-btn-group">
+        <button class="hud-btn" data-target="orion">Orion</button>
+        <button class="hud-btn" data-target="ursa">Big Dipper</button>
+        <button class="hud-btn" data-target="crux">Crux</button>
+        <button class="hud-btn" data-target="random">Random</button>
+      </div>
+      <div class="control-row">
+        <div class="label-val"><span>Right Ascension &alpha;</span><span id="val-trk-ra">83.8&deg;</span></div>
+        <input type="range" id="slider-trk-ra" min="0" max="360" step="0.1" value="83.8">
+      </div>
+      <div class="control-row">
+        <div class="label-val"><span>Declination &delta;</span><span id="val-trk-dec">-1.0&deg;</span></div>
+        <input type="range" id="slider-trk-dec" min="-90" max="90" step="0.1" value="-1.0">
+      </div>
+      <div class="control-row">
+        <div class="label-val"><span>Roll</span><span id="val-trk-roll">0.0&deg;</span></div>
+        <input type="range" id="slider-trk-roll" min="0" max="360" step="0.5" value="0">
+      </div>
+
+      <div class="section-title">Sensor Model</div>
+      <div class="control-row">
+        <div class="label-val"><span>Field of View</span><span id="val-trk-fov">15&deg;</span></div>
+        <input type="range" id="slider-trk-fov" min="8" max="25" step="1" value="15">
+      </div>
+      <div class="control-row">
+        <div class="label-val"><span>Exposure</span><span id="val-trk-exp">100 ms</span></div>
+        <input type="range" id="slider-trk-exp" min="10" max="400" step="10" value="100">
+      </div>
+      <div class="control-row">
+        <div class="label-val"><span>Read Noise</span><span id="val-trk-noise">10 e&minus;</span></div>
+        <input type="range" id="slider-trk-noise" min="0" max="80" step="1" value="10">
+      </div>
+      <div class="control-row">
+        <div class="label-val"><span>Hot Pixels</span><span id="val-trk-hot">30</span></div>
+        <input type="range" id="slider-trk-hot" min="0" max="400" step="10" value="30">
+      </div>
+      <div class="control-row">
+        <div class="label-val"><span>ID Catalog Limit</span><span id="val-trk-mag">V &le; 5.5</span></div>
+        <input type="range" id="slider-trk-mag" min="4.0" max="6.0" step="0.1" value="5.5">
+      </div>
+
+      <button class="action-btn" id="btn-trk-capture">📸 Capture &amp; Solve</button>
+      <button class="action-btn" id="btn-trk-auto">🛰️ Auto Slew &amp; Track: OFF</button>
+      <button class="action-btn" id="btn-trk-mc">📊 Monte Carlo (100 random attitudes)</button>
+    </div>
   </aside>
 
   <!-- Right Telemetry Panel -->
@@ -649,6 +734,24 @@
       <p style="font-size:11px; color:var(--text-muted); line-height:1.45;">
         Click anywhere on the force field surface or background space to manually fire plasma bolts and induce localized shockwave ripples!
       </p>
+    </div>
+    <div id="tracker-telemetry" style="display:none;">
+      <div class="panel-title">
+        <span>Sensor Frame</span>
+        <span style="font-size:10px; color:var(--accent);" id="trk-frame-info">1024&times;1024</span>
+      </div>
+      <canvas id="tracker-canvas" width="512" height="512"></canvas>
+      <div id="trk-status" class="tracker-status">STANDBY</div>
+      <div class="telemetry-item"><span class="key">True &alpha; / &delta; / roll</span><span class="val" id="trk-true">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Est. &alpha; / &delta; / roll</span><span class="val" id="trk-est">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Cross-boresight err</span><span class="val" id="trk-err-xb">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Roll err</span><span class="val" id="trk-err-roll">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Stars detected / ID'd</span><span class="val" id="trk-counts">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Fit residual (rms)</span><span class="val" id="trk-resid">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Pixel scale</span><span class="val" id="trk-scale">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Render / detect / ID</span><span class="val" id="trk-time">&ndash;</span></div>
+      <div class="section-title" style="margin-top:14px;">Monte Carlo</div>
+      <p id="trk-mc" style="font-size:11px; color:var(--text-muted); line-height:1.5; font-family:var(--font-mono);">Not run yet.</p>
     </div>
   </aside>
 
@@ -860,8 +963,9 @@
 
       const stars = new THREE.Points(starGeo, starMat);
       scene.add(stars);
+      return stars;
     }
-    createDeepSpaceStarfield();
+    const decorativeStarfield = createDeepSpaceStarfield();
 
     /* =========================================================================
        MODE 1: ASTRODYNAMIC GRAVITATIONAL POTENTIAL FIELD (CRTBP)
@@ -1718,49 +1822,51 @@
     /* =========================================================================
        MODE TOGGLE & UI HANDLERS
        ========================================================================= */
+    const MODES = {
+      gravity: {
+        tab: 'tab-gravity', controls: 'gravity-controls', telemetry: 'gravity-telemetry',
+        tip: 'HOVER: <span class="status-highlight">Lagrange Point Info</span>',
+        camera: [0, -2.4, 2.2], hum: 220
+      },
+      shield: {
+        tab: 'tab-shield', controls: 'shield-controls', telemetry: 'shield-telemetry',
+        tip: 'CLICK FIELD: <span class="status-highlight">Fire Plasma Bolt & Shockwave</span>',
+        camera: [0, -2.2, 1.4], hum: 330
+      },
+      tracker: {
+        tab: 'tab-tracker', controls: 'tracker-controls', telemetry: 'tracker-telemetry',
+        tip: 'SLIDERS: <span class="status-highlight">Set Attitude &rarr; Capture &amp; Solve</span>',
+        camera: null, hum: 440
+      }
+    };
+
     function switchMode(mode) {
+      const prev = currentMode;
       currentMode = mode;
       tooltipCard.style.display = 'none';
       document.body.style.cursor = 'default';
-      const tabGrav = document.getElementById('tab-gravity');
-      const tabShield = document.getElementById('tab-shield');
-      const gravCtrl = document.getElementById('gravity-controls');
-      const shieldCtrl = document.getElementById('shield-controls');
-      const gravTel = document.getElementById('gravity-telemetry');
-      const shieldTel = document.getElementById('shield-telemetry');
-      const modeTip = document.getElementById('mode-tip');
-      const reticle = document.getElementById('targeting-reticle');
 
-      if (mode === 'gravity') {
-        tabGrav.classList.add('active');
-        tabShield.classList.remove('active');
-        gravCtrl.style.display = 'block';
-        shieldCtrl.style.display = 'none';
-        gravTel.style.display = 'block';
-        shieldTel.style.display = 'none';
-        gravityGroup.visible = true;
-        shieldGroup.visible = false;
-        reticle.style.display = 'none';
-        modeTip.innerHTML = 'HOVER: <span class="status-highlight">Lagrange Point Info</span>';
+      for (const [key, m] of Object.entries(MODES)) {
+        const on = key === mode;
+        document.getElementById(m.tab).classList.toggle('active', on);
+        document.getElementById(m.controls).style.display = on ? 'block' : 'none';
+        document.getElementById(m.telemetry).style.display = on ? 'block' : 'none';
+      }
+      gravityGroup.visible = mode === 'gravity';
+      shieldGroup.visible = mode === 'shield';
+      decorativeStarfield.visible = mode !== 'tracker';
+      document.getElementById('targeting-reticle').style.display = mode === 'shield' ? 'block' : 'none';
+      document.getElementById('mode-tip').innerHTML = MODES[mode].tip;
 
-        camera.position.set(0, -2.4, 2.2);
-        controls.target.set(0, 0, 0);
+      if (prev === 'tracker' && mode !== 'tracker') window.TrackerMode && TrackerMode.deactivate();
+      if (mode === 'tracker') {
+        window.TrackerMode && TrackerMode.activate();
       } else {
-        tabShield.classList.add('active');
-        tabGrav.classList.remove('active');
-        shieldCtrl.style.display = 'block';
-        gravCtrl.style.display = 'none';
-        shieldTel.style.display = 'block';
-        gravTel.style.display = 'none';
-        gravityGroup.visible = false;
-        shieldGroup.visible = true;
-        reticle.style.display = 'block';
-        modeTip.innerHTML = 'CLICK FIELD: <span class="status-highlight">Fire Plasma Bolt & Shockwave</span>';
-
-        camera.position.set(0, -2.2, 1.4);
+        controls.maxDistance = 25.0;
+        camera.position.set(...MODES[mode].camera);
         controls.target.set(0, 0, 0);
       }
-      playHumSound(mode === 'gravity' ? 220 : 330, 0.25);
+      playHumSound(MODES[mode].hum, 0.25);
     }
 
     function setPreset(type, el) {
@@ -1863,6 +1969,8 @@
         }
         potentialShaderMat.uniforms.uTime.value = time;
         updateParticles(dt);
+      } else if (currentMode === 'tracker') {
+        if (window.TrackerMode) TrackerMode.update(dt, time);
       } else {
         shieldShaderMat.uniforms.uTime.value = time;
         shieldShaderMat.uniforms.uIntegrity.value = shieldIntegrity;
@@ -1907,5 +2015,7 @@
     initParticleSystem();
     animate();
   </script>
+  <!-- Mode 3: Star tracker scene, sensor display and controls -->
+  <script src="js/mode_tracker.js"></script>
 </body>
 </html>
