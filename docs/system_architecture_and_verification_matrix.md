@@ -74,7 +74,7 @@ Scene
 
 ## 3. Numerical Verification & Accuracy Matrix
 
-This matrix formalizes the verification tests performed across the engine:
+This matrix formalizes the verification tests performed across the engine. VER-01 .. VER-07 are automated in `tests/crtbp.test.js` (run `npm test`, Node 18+); VER-08 and VER-09 are verified manually in the browser.
 
 | Test ID | Verified Domain | Nominal / Analytical Benchmark | Simulation Output | Residual / Error | Pass / Fail Status |
 | :---: | :--- | :--- | :--- | :---: | :---: |
@@ -118,4 +118,4 @@ Measured on standard hardware (Apple Silicon M-series / Modern Desktop Chromium 
 * **Orbital Eccentricity ($e > 0$)**: The primaries are assumed to travel on circular coplanar orbits.
 * **Non-Spherical Gravity**: Primaries are treated as point masses without $J_2, J_3$ oblateness zonal harmonics.
 * **Relativistic & Solar Radiation Pressure (SRP)**: Photonic radiation pressure and post-Newtonian relativistic corrections are omitted.
-* **Symplectic Long-Term Propagation**: The test particles use semi-implicit Euler integration optimized for 60 FPS visual continuity rather than flight-grade symplectic Jacobi constant preservation over centuries.
+* **Flight-Grade Long-Term Propagation**: The test particles use a second-order symmetric splitting integrator (bounded Jacobi error on regular orbits) tuned for 60 FPS visual continuity, not a high-order flight-grade propagator for centuries-long or close-encounter trajectories.

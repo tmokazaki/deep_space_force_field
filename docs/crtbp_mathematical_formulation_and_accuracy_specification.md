@@ -75,7 +75,7 @@ $$V_g(x, y, z) = -\frac{1 - \mu}{r_1} - \frac{\mu}{r_2}$$
 Combining the centrifugal potential $V_c = -\frac{1}{2}(x^2 + y^2)$ with $V_g$, we define the **Effective Potential $\Omega(x, y, z)$**:
 $$\Omega(x, y, z) = \frac{1}{2}(x^2 + y^2) + \frac{1 - \mu}{r_1} + \frac{\mu}{r_2}$$
 
-> **Note on Softened Kernel:** In the numerical renderer, to avoid numerical overflow at the point-mass centers without altering deep space mechanics, a small Plummer softening parameter $\epsilon = 0.035$ is used:
+> **Note on Softened Kernel:** The softened kernel below is used **only for the visual height of the potential surface mesh**, to avoid numerical overflow at the point-mass centers. The particle dynamics, the force vector field and the Lagrange point solver all use the exact field ($\epsilon = 0$), so $\nabla\Omega$ vanishes exactly at the rendered $L_1 \dots L_5$ markers (see `js/crtbp.js`):
 > $$r_{1, \epsilon} = \sqrt{(x + \mu)^2 + y^2 + z^2 + \epsilon^2}, \quad r_{2, \epsilon} = \sqrt{(x - 1 + \mu)^2 + y^2 + z^2 + \epsilon^2}$$
 
 ---
@@ -219,13 +219,12 @@ Comparison of the values calculated by the engine's Newton-Raphson routine again
 ### 5.2 Numerical Propagation: Symplectic vs. Semi-Implicit Euler
 The test particle flow field integrates the state vector $\mathbf{s} = [x, y, z, \dot{x}, \dot{y}, \dot{z}]^T$.
 
-1. **First-Order Semi-Implicit Euler (Implemented for 60 FPS Browser Graphics)**:
-   $$\mathbf{v}_{k+1} = \mathbf{v}_k + \mathbf{a}(\mathbf{r}_k, \mathbf{v}_k)\Delta t$$
-   $$\mathbf{r}_{k+1} = \mathbf{r}_k + \mathbf{v}_{k+1}\Delta t$$
-   * **Local Truncation Error (LTE)**: $\mathcal{O}(\Delta t^2)$
-   * **Global Truncation Error (GTE)**: $\mathcal{O}(\Delta t)$
-   * **Jacobi Integral Conservation**: Not unconditionally conserved; exhibits secular energy drift $\Delta C \propto \Delta t \cdot t$.
-   * **Applicability**: Ideal for high-density particle clouds ($N > 2000$) visualizing general drift lines and Coriolis deflection without GPU/CPU thermal throttling.
+1. **Second-Order Symmetric Splitting with Exact Coriolis Rotation (Implemented, `CRTBP.stepPlanar`)**:
+   The vector field is split into a gradient kick $\dot{\mathbf{v}} = \nabla\Omega(\mathbf{r})$, a Coriolis rotation $\dot{\mathbf{v}} = -2\,\hat{\mathbf{z}} \times \mathbf{v}$ (solved exactly as a rotation of $\mathbf{v}$ by angle $-2\Delta t$) and a drift $\dot{\mathbf{r}} = \mathbf{v}$, composed symmetrically:
+   $$\Phi_{\Delta t} = K_{\Delta t/2} \circ R_{\Delta t/2} \circ D_{\Delta t} \circ R_{\Delta t/2} \circ K_{\Delta t/2}$$
+   * **Global Truncation Error (GTE)**: $\mathcal{O}(\Delta t^2)$ (verified by the convergence test in `tests/crtbp.test.js`).
+   * **Jacobi Integral Conservation**: The Coriolis rotation does no work and preserves $|\mathbf{v}|$ exactly; on a Trojan libration orbit $|\Delta C| < 10^{-6}$ over $t = 200$ with $\Delta t = 0.01$ (about 200x smaller than explicit Euler).
+   * **Frame-rate independence**: Each rendered frame is advanced in fixed sub-steps $\Delta t \le 0.005$; particles that approach a primary closer than the capture radius are re-seeded.
 
 2. **Flight-Grade Alternative (Runge-Kutta 7(8) Dormand-Prince / Symplectic Störmer-Verlet)**:
    * For mission planning (e.g., Artemis gateway trajectories or JWST halo station-keeping), higher-order symplectic integrators preserve the symplectic 2-form $d\mathbf{p} \wedge d\mathbf{q}$, bounding energy error to:

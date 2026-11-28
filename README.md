@@ -22,7 +22,7 @@ Governed strictly by analytical celestial mechanics in the **synodic (rotating) 
   * Dynamic vector field displaying the net effective acceleration $\mathbf{F} = \nabla\Omega(x, y, z)$ (gravitational attraction + centrifugal gradient).
   * Color-coded and scaled logarithmically.
 * **Test Particle Stream & Synodic Drift**:
-  * Up to 2,400 test particles integrated in real time under rotating frame equations:
+  * Up to 2,400 test particles integrated in real time (second-order splitting with exact Coriolis rotation, fixed sub-steps) under rotating frame equations:
     $$\ddot{x} - 2\dot{y} = \frac{\partial \Omega}{\partial x}, \quad \ddot{y} + 2\dot{x} = \frac{\partial \Omega}{\partial y}, \quad \ddot{z} = \frac{\partial \Omega}{\partial z}$$
   * Captures Coriolis drift, chaotic Lyapunov transfers, horseshoe orbits, and Trojan entrapment around $L_4/L_5$.
 * **System Presets**:
@@ -85,6 +85,16 @@ Then visit `http://localhost:8000` in your web browser.
 
 ---
 
+## 🧪 Tests
+
+The CRTBP physics core (`js/crtbp.js`) is a dependency-free module shared by the browser app and the Node test suite, which automates verification items `VER-01` .. `VER-07` (Lagrange points, gradient residuals, Jacobi-constant conservation and integrator convergence order):
+
+```bash
+npm test   # requires Node.js 18+
+```
+
+---
+
 ## 📚 Grounding Documentation & Specifications
 
 Comprehensive theoretical formulations, derivations, accuracy specifications, and verification matrices are provided in the [`docs/`](docs/) directory:
@@ -115,6 +125,11 @@ deep_space_force_field/
 │   ├── crtbp_mathematical_formulation_and_accuracy_specification.md
 │   ├── tactical_force_field_shader_and_vfx_specification.md
 │   └── system_architecture_and_verification_matrix.md
+├── js/
+│   └── crtbp.js                # Pure CRTBP physics core (potential, gradient, L1..L5, integrator)
+├── tests/
+│   └── crtbp.test.js           # Node test suite (VER-01 .. VER-07)
+├── package.json                # `npm test` script
 ├── libs/
 │   ├── three.min.js            # Three.js r128 3D rendering library
 │   └── OrbitControls.js        # Smooth orbital camera controls
