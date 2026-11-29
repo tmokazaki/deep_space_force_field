@@ -1,14 +1,19 @@
 # Star Tracker Simulation Specification
-## Lost-in-Space Attitude Determination: Sensor Model, Image Processing, Star Identification and Verification
+## Lost-in-Space and Tracking Attitude Determination: Sensor Model, Motion Blur, Image Processing, Star Identification and Verification
 
-**Document Version:** 2.0
+**Document Version:** 2.1
 **Target System:** Mode 3 of the Deep Space Force Field Suite
 **Core Implementation:**
 [`js/startracker.js`](../js/startracker.js) (algorithms, pure functions) ·
 [`js/mode_tracker.js`](../js/mode_tracker.js) (3D scene, sensor display, controls) ·
 [`js/star_catalog.js`](../js/star_catalog.js) (catalog data)
-**Verification:** [`tests/startracker.test.js`](../tests/startracker.test.js) (ST-01 … ST-12) ·
+**Verification:** [`tests/startracker.test.js`](../tests/startracker.test.js) (ST-01 … ST-18) ·
 [`tools/benchmark_star_tracker.js`](../tools/benchmark_star_tracker.js) (all measured numbers in this document)
+
+| Version | Changes |
+| :---: | :--- |
+| 2.0 | Static lost-in-space pipeline: sensor model, centroiding, pair database, triangle identification, q-method, outlier rejection, benchmark |
+| 2.1 | Motion blur (§5.6); per-star centroid uncertainty, streak length from blob moments and streak-fragment rejection (§6); weighted q-method and attitude covariance (§8); **tracking mode** with region-of-interest centroiding (§7.6); rate sweep and covariance-consistency results (§10.5–10.6); ST-13 … ST-18 |
 
 ---
 
@@ -20,7 +25,7 @@
 4. [Star Catalog](#4-star-catalog)
 5. [Sensor Model and Image Synthesis](#5-sensor-model-and-image-synthesis)
 6. [Image Processing: Detection and Centroiding](#6-image-processing-detection-and-centroiding)
-7. [Lost-in-Space Star Identification](#7-lost-in-space-star-identification)
+7. [Star Identification (Lost-in-Space and Tracking)](#7-star-identification-lost-in-space-and-tracking)
 8. [Attitude Determination](#8-attitude-determination)
 9. [Error Metrics and Accuracy Theory](#9-error-metrics-and-accuracy-theory)
 10. [Measured Performance](#10-measured-performance)
@@ -55,13 +60,32 @@ Because the true attitude used to render the frame is known exactly, every stage
 evaluated quantitatively: detection completeness, centroid error, identification
 correctness and attitude error.
 
-**In scope (this version):** static (non-rotating) frames; ideal pinhole optics;
-realistic photometry, noise, saturation and hot pixels; robust centroiding;
-triangle-based identification with full-field verification; Davenport q-method with
-outlier rejection; Monte Carlo evaluation.
+Once the attitude is known, a real tracker switches to **tracking mode**. It predicts
+where each star will appear from the previous solution and the gyro rate, and measures
+only small windows around those predictions. This is faster, and it keeps working at
+angular rates where motion blur defeats lost-in-space identification. Both modes are
+simulated here:
 
-**Out of scope:** motion blur, tracking mode, optical distortion, stray light, and
-aberration or proper-motion corrections. See [§15](#15-limitations-and-roadmap).
+```
+            ┌──────────── no prior / track lost ────────────┐
+            ▼                                               │
+   LOST-IN-SPACE (triangles) ──ok──► attitude ──► gyro propagation ──► TRACKING (ROI windows)
+            ▲                                                              │
+            └─────────────────────────── fail ◄────────────────────────────┘
+```
+
+**In scope (this version):**
+* ideal pinhole optics; realistic photometry, noise, saturation and hot pixels;
+* **motion blur** from a constant body rate during the exposure;
+* robust centroiding with per-star uncertainty;
+* triangle-based identification with full-field verification;
+* **tracking mode** with region-of-interest (ROI) centroiding;
+* weighted Davenport q-method with outlier rejection and **covariance**;
+* Monte Carlo and angular-rate sweeps.
+
+**Out of scope:** optical distortion, stray light, aberration or proper-motion
+corrections, and a filtered (Kalman) time-series estimate. See
+[§15](#15-limitations-and-roadmap).
 
 ---
 
@@ -92,13 +116,20 @@ flowchart LR
         Ver["Full-field verification<br/>(≥ 5 stars ≤ 1.5 px)"]
     end
     subgraph Est["Attitude"]
-        Q["Davenport q-method"]
+        Q["Weighted q-method<br/>(1/σᵢ²)"]
         Rej["Subset-consistency<br/>outlier rejection"]
-        Chk["Residual check<br/>(rms ≤ 0.6 px)"]
+        Chk["Residual check,<br/>covariance"]
     end
+    subgraph Trk["Tracking Mode"]
+        Pred["Prediction: previous Â<br/>propagated with gyro ω"]
+        ROI["ROI windows on<br/>predicted streaks"]
+    end
+    Rate["Body rate ω<br/>(motion blur)"] --> PSF
     Att --> Proj
     Cat6 --> Proj --> PSF --> Noise --> BG --> Spike --> Blob --> Cen --> Tri
-    DB --> Tri --> Ver --> Q --> Rej --> Chk --> Out["Estimated attitude Â,<br/>quaternion, matches"]
+    DB --> Tri --> Ver --> Q --> Rej --> Chk --> Out["Estimated attitude Â,<br/>quaternion, covariance, matches"]
+    Noise --> ROI
+    Out -. next frame .-> Pred --> ROI --> Q
     Out -. compare with A .-> Err["Cross-boresight /<br/>roll / total error"]
 ```
 
@@ -111,7 +142,7 @@ flowchart LR
 | `js/mode_tracker.js` | Mode 3 UI: celestial sphere, spacecraft rig and FOV pyramid (Three.js), sensor-frame canvas, telemetry, controls, auto-track and Monte Carlo. Exposes `window.TrackerMode`. | `StarTracker`, `STAR_CATALOG`, globals from `index.html` (`THREE`, `scene`, `camera`, `controls`, `playHumSound`) |
 | `tools/build_star_catalog.js` | Regenerates `js/star_catalog.js` from the source data. | Node |
 | `tools/benchmark_star_tracker.js` | Seeded Monte Carlo benchmark; prints the tables of [§10](#10-measured-performance). | Node |
-| `tests/startracker.test.js` | Automated verification ST-01 … ST-12. | `node:test` |
+| `tests/startracker.test.js` | Automated verification ST-01 … ST-18. | `node:test` |
 
 All modules are classic scripts with no build step, so the suite still runs when
 `index.html` is opened directly from disk (`file://`). Browsers block ES modules and
@@ -119,15 +150,24 @@ Web Workers on `file://`.
 
 ### 2.3 Runtime Data Flow in the UI
 
-1. A slider, target button or the auto-track timer updates the **true attitude**
-   `(ra, dec, roll)` and the sensor parameters in `TrackerMode.state`.
+1. A slider, target button or the auto-slew timer updates the **true attitude**
+   `(ra, dec, roll)`, the body rate and the sensor parameters in `TrackerMode.state`.
+   In auto-slew the true attitude is propagated physically with the body rate
+   (`propagateAttitude`), and the simulation time advances.
 2. `capture()` builds the camera (`makeCamera`). If the FOV or the ID-catalog limit
    changed, it rebuilds the identification catalog and pair database
    (`ensureDatabase`, typically 15–110 ms).
-3. `renderImage` → `detectStars` → `identify` run synchronously on the main thread.
-   That takes about 50–100 ms per frame in the browser.
-4. Results update the sensor canvas, the telemetry panel and the 3D markers on the
-   identified catalog stars.
+3. `renderImage` (with motion blur) and `detectStars` run.
+4. **Tracking mode** (if enabled and a previous estimate exists): the last estimate
+   is propagated with the gyro rate (the true rate plus a uniform ±0.01°/s error per
+   axis) to the current time, and `track` measures the ROI windows. If tracking fails,
+   or there is no estimate, `identify` (lost-in-space) is used. The "Solver" telemetry
+   field shows `TRACKING (ROI)`, `LOST-IN-SPACE` or `REACQUIRE (track: reason)`.
+5. Results update the sensor canvas (including ROI rectangles), the telemetry panel and
+   the 3D markers. An accepted solution becomes the prior for the next capture.
+
+Rendering, detection and identification together take about 50–100 ms per frame in the
+browser, on the main thread.
 
 ---
 
@@ -365,6 +405,46 @@ Box–Muller Gaussian. Every test and benchmark is seeded and therefore exactly
 reproducible. The UI seeds from the clock for interactive captures, and uses the
 fixed seed 12345 for the Monte Carlo button.
 
+### 5.6 Motion Blur
+
+A spacecraft rotating at body rate $\boldsymbol\omega$ (rad/s, body frame) sees every
+inertial direction move as $\dot{\mathbf b} = -\boldsymbol\omega \times \mathbf b$, so
+the attitude evolves as
+
+$$A(t) = R(-\boldsymbol\omega t)\,A(0)$$
+
+where $R(\boldsymbol\theta)$ is the Rodrigues rotation matrix for the rotation vector
+$\boldsymbol\theta$ (`rotationMatrix`, `propagateAttitude`; verified against the
+kinematic equation by ST-13).
+
+`renderImage(cat, cam, A, rng, { omega })` treats $A$ as the attitude at
+**mid-exposure**, the time that the solution refers to. Each star is rendered as a
+streak by summing the pixel-integrated PSF at $K$ sub-exposure positions:
+
+$$t_q = T\Big(\frac{q + \tfrac12}{K} - \tfrac12\Big),\quad q = 0 \dots K-1, \qquad
+K = \max\!\big(1, \lceil L / 0.25\,\text{px} \rceil\big)$$
+
+each with flux $N_e/K$, where $L$ is the image-plane distance between the positions at
+$t = \pm T/2$. With successive positions at most 0.25 px apart (a quarter of the PSF
+σ), the sum cannot be distinguished from the continuous streak. Each star records its
+`streakPx = L`.
+
+| Rate (cross-boresight) | Streak length (15°, 100 ms) |
+| :---: | :---: |
+| 1°/s | 6.9 px |
+| 2°/s | 13.8 px |
+| 4°/s | 27.6 px |
+| 6°/s | 41.5 px |
+| 10°/s | 69 px |
+
+The streak length is $\omega T f$: 1°/s moves a star by 360″ in 100 ms, or 6.8 px at
+53″/px. A rotation **about the boresight** (roll) moves stars along arcs whose length
+grows with the distance from the centre. 20°/s of roll gives a mean streak of 26 px.
+
+The streak spreads the same flux over many more pixels, so the per-pixel signal-to-noise
+ratio drops in proportion to the streak length. This sets the rate limit of
+lost-in-space identification ([§10.5](#105-angular-rate-sweep-motion-blur-and-tracking)).
+
 ---
 
 ## 6. Image Processing: Detection and Centroiding
@@ -405,17 +485,56 @@ off the star (found during development and fixed; covered by ST-07).
   recursion), 8-connectivity.
 * **Rejection:** blobs with fewer than 3 pixels (residual noise peaks, hot pixels).
 * **Ranking:** blobs are sorted by integrated flux $\sum(\text{DN} - \hat B)$, and the
-  brightest 30 are kept.
-* **Edge exclusion:** a blob whose peak lies within `window + 1` = 4 px of the
-  detector edge is discarded. Its PSF is truncated, so its centroid is biased inward
+  brightest 30 usable blobs are kept.
+* **Edge exclusion:** a blob is discarded when its centroid window (§6.4) reaches the
+  detector edge (1 px margin). Its PSF is truncated, so its centroid is biased inward
   (by up to about 0.5 px). This bias caused a 71″ roll error in a sparse field before
   the rule was added (ST-11).
+
+#### 6.3.1 Streak Length from Blob Moments
+
+During labelling, the first and second moments of each blob's pixel coordinates are
+accumulated. With the covariance eigenvalues $\lambda_1 \ge \lambda_2$, a line of
+length $L$ blurred by the PSF has variance $L^2/12 + s^2$ along the line and $s^2$
+across it, so
+
+$$L \approx \sqrt{12\,(\lambda_1 - \lambda_2)}, \qquad \lambda_1 - \lambda_2 = \sqrt{(c_{xx} - c_{yy})^2 + 4c_{xy}^2}$$
+
+A round spot gives $L \approx 0$ however bright (and therefore large) it is, and the
+estimate does not depend on the streak direction, so diagonal streaks and roll arcs
+are handled too. Measured: true mean streak 27.3 px, estimate 27.7 px at 4°/s;
+2.0 px for static frames.
+
+> **Design history.** A first version used the bounding-box diagonal. Saturated bright
+> stars then looked "long" in static frames, and the fragment filter below wrongly
+> removed faint stars (completeness for $V$ 5.5–6.0 fell from 99.7 % to 90.4 %). The
+> moment-based length removed this side effect.
+
+#### 6.3.2 Streak-Fragment Rejection
+
+Under strong blur, a faint streak can drop below the threshold part-way and break into
+short **fragments**, whose centroids sit several pixels from the star's mid-exposure
+position. When the fragments of different stars are displaced the same way, they form
+a *translated copy* of the true star pattern. That copy identifies the right stars but
+yields an attitude off by the displacement. This happened in testing: at 6°/s, four
+fragments displaced by 13.5 px produced a 0.2° error with a tiny fit residual, which
+no internal consistency check can catch.
+
+Bright stars always show the full streak. The frame's streak length is therefore
+estimated as the median $L$ of the 5 brightest blobs. When it exceeds $2w = 6$ px,
+blobs with $L < 0.6 \times$ that value are treated as fragments and not used.
+`fragmentsRejected` and `streakPx` are reported. After this rule, no attitude error
+above 0.1° occurred in 1,470 blurred lost-in-space trials (2–10°/s, three rotation
+axes).
 
 ### 6.4 Centroiding
 
 For each blob, an intensity-weighted centroid with the background subtracted is
-computed in a $(2w+1)^2 = 7 \times 7$ window around the peak pixel. Only positive
-excesses are used:
+computed in a window made of the union of the $(2w+1)^2 = 7 \times 7$ window around
+the peak pixel and the blob's bounding box grown by 1 px. For compact spots this is
+exactly the 7 × 7 window. For streaks it covers the whole streak. (A wider 3 px
+margin around streaks was tested and was worse, because it added more background
+noise than it recovered streak-end flux.) Only positive excesses are used:
 
 $$\hat u = \frac{\sum_{p} \max(0, \text{DN}_p - \hat B)\,(i_p + 0.5)}{\sum_{p} \max(0, \text{DN}_p - \hat B)}, \qquad
 \hat v = \frac{\sum_{p} \max(0, \text{DN}_p - \hat B)\,(j_p + 0.5)}{\sum_{p} \max(0, \text{DN}_p - \hat B)}$$
@@ -423,16 +542,50 @@ $$\hat u = \frac{\sum_{p} \max(0, \text{DN}_p - \hat B)\,(i_p + 0.5)}{\sum_{p} \
 The 7 × 7 window spans ±3σ of the PSF, enough to capture the profile while limiting
 the noise from background pixels. The measured accuracy is in
 [§10.3](#103-centroid-accuracy-and-completeness-vs-magnitude): the median error
-ranges from 0.004 px (bright, unsaturated) to 0.05 px ($V \approx 6$).
+ranges from 0.005 px (bright, unsaturated) to 0.05 px ($V \approx 6$). Streak
+centroids are unbiased with respect to the mid-exposure position (mean along-track
+error $< 0.02$ px at 1°/s; ST-14).
+
+#### 6.4.1 Per-Star Centroid Uncertainty
+
+Each centroid carries an uncertainty, propagated from the pixel noise. Each pixel
+contributes its variance (background and read noise $\hat\sigma^2$, plus its own shot
+noise) times its squared lever arm:
+
+$$\sigma_u^2 = \frac{\sum_p (\hat\sigma^2 + e_p)\,(x_p - \hat u)^2}{\big(\sum_p e_p\big)^2}, \quad
+\sigma_v^2 \text{ likewise}, \qquad
+\sigma_\star = \sqrt{\tfrac12(\sigma_u^2 + \sigma_v^2) + \sigma_{\text{sys}}^2}$$
+
+with $e_p = \max(0, \text{DN}_p - \hat B)$.
+
+* **Systematic floor** $\sigma_{\text{sys}} = 0.02$ px, added in quadrature. Without
+  it, the brightest stars (photon σ ≈ 0.005 px) received about 40× the weight of faint
+  ones, and their real 0.01–0.02 px errors (from faint neighbours and window
+  truncation) dominated the roll tail. Over 80 frames per case:
+
+  | Floor | Static roll p50 / p95 | 3°/s cross-boresight p50 | 3°/s roll p50 |
+  | :---: | :---: | :---: | :---: |
+  | none | 1.72″ / 10.01″ | 0.97″ | 6.20″ |
+  | 0.01 px | 1.80″ / 8.77″ | 0.93″ | 6.24″ |
+  | **0.02 px (chosen)** | **1.59″ / 6.69″** | **1.03″** | **6.48″** |
+  | 0.05 px | 1.81″ / 7.12″ | 1.12″ | 6.61″ |
+  | unweighted (equal σ) | 1.93″ / 7.74″ | 1.60″ | 9.70″ |
+
+* **Saturation floor:** if the window contains a pixel at ≥ 98 % of the saturation
+  level, $\sigma_\star \ge 0.15$ px, because a flat core biases the centroid beyond
+  photon statistics. The saturation level is taken from `opts.saturationLevel`, or
+  inferred from the frame: clipped pixels all hold exactly the full-well value, so a
+  maximum shared by at least 2 pixels is the saturation level. Omitting the floor
+  allowed a 61.6″ error in a sparse field (ST-12).
 
 ### 6.5 Output
 
-`{ stars: [{u, v, flux, pixels}], background, noise, threshold, hotPixelsRemoved }`.
+`{ stars: [{u, v, flux, pixels, sigmaPx, saturated, lengthPx}], background, noise, threshold, hotPixelsRemoved, streakPx, fragmentsRejected }`.
 The stars are sorted by decreasing flux.
 
 ---
 
-## 7. Lost-in-Space Star Identification
+## 7. Star Identification (Lost-in-Space and Tracking)
 
 ### 7.1 Problem Statement
 
@@ -504,7 +657,11 @@ For each surviving catalog triangle $(a, b, c)$:
 1. Solve a provisional attitude from the three vector pairs (q-method, [§8.1](#81-wahbas-problem-and-the-davenport-q-method)).
 2. Use `coneSearch` to find the ID-catalog stars within $\rho + 0.01$ rad of the
    provisional boresight, and project them onto the detector.
-3. Match every detection to its nearest unused projected star within **1.5 px**.
+3. Match every detection to its nearest unused projected star within
+   $\max(1.5\ \text{px},\ 4\sigma_\star)$, capped at 6 px (`matchToPrediction`). The
+   per-star term widens the gate only for poorly measured detections (long, faint
+   streaks). Compact stars keep the tight 1.5 px gate that makes chance coincidences
+   negligible.
 4. Accept the hypothesis at once when **5 stars** are verified (`acceptMatches`).
    Otherwise keep the best hypothesis so far, and stop after 4,000 hypotheses
    (`maxHypotheses`).
@@ -529,7 +686,7 @@ It "solved" 8 of 20 mirrored fields.
 ### 7.5 Output
 
 `identify(detections, cam, cat, db, opts)` returns
-`{ ok, A, q, matches: [{det, cat, residualPx, residual}], rejected, residualRms, hypothesesTested, trianglesTried, reason }`.
+`{ ok, A, q, covariance, matches: [{det, cat, residualPx, residual, sigmaPx}], rejected, residualRms, hypothesesTested, trianglesTried, reason }`.
 When `ok` is false, `reason` explains why: `too few stars`,
 `no catalog triangle matched`, `only N stars verified`, or `fit residual … too large`.
 
@@ -541,7 +698,71 @@ When `ok` is false, `reason` explains why: `too few stars`,
 | `minMatches` | 5 | Verified stars needed to declare an identification |
 | `acceptMatches` | 5 | Verified stars that end the search early |
 | `maxHypotheses` | 4,000 | Search cap |
-| `maxResidualPx` | 0.6 | Maximum final fit rms |
+| `maxResidualPx` | 0.6 | Maximum final fit rms (see §8.3) |
+
+### 7.6 Tracking Mode: Region-of-Interest Centroiding
+
+Once an attitude is known, re-running the combinatorial search on every frame is
+unnecessary and, under motion blur, it fails. `track(image, cam, cat, Apred, { omega })`
+implements the tracking mode of real star trackers.
+
+**Prediction.** The caller propagates the last accepted estimate with the gyro rate:
+$A_{\text{pred}} = R(-\tilde{\boldsymbol\omega}\,\Delta t)\,\hat A_{\text{prev}}$. The
+UI, tests and benchmark use $\Delta t = 0.5$ s and a gyro error that is uniform in
+±0.01°/s per axis, which gives a prediction error of about 18″ (0.3 px).
+
+**Windows.** For each ID-catalog star in the predicted field, the streak end points
+are projected at $t = \pm T/2$ using the gyro rate. The **acquisition window** is
+their bounding box plus a 5 px margin, which covers the prediction error. Windows
+that do not lie fully on the detector are skipped. The 25 brightest predicted stars
+are measured.
+
+**Two-stage centroiding.**
+
+1. **Acquisition:** the background-subtracted centroid over the whole acquisition
+   window, **without any threshold**. A faint streak that is broken into fragments,
+   or never crosses the blob threshold at all, is still measured with its full flux.
+   This is what lets tracking work where lost-in-space detection fails.
+2. **Refinement:** a tight window (streak extent ± 3 px, i.e. 3σ of the PSF) is
+   re-centred on the measured centroid and measured again, twice. This removes the
+   background pixels that the prediction margin added, and makes the result
+   independent of the prediction error. (Using only positive pixels in this stage was
+   tested and was worse: combined with re-centring it biases the centroid.)
+
+A window is used if its SNR $= F/\sqrt{N_{\text{pix}}\hat\sigma^2 + F} \ge 6$. Its
+centroid σ is propagated from the pixel noise exactly as in §6.4.1, including the
+systematic and saturation floors.
+
+**Solution.** The identities are known from the prediction, so there is no
+combinatorial search and nothing to mis-associate. The attitude is solved with the
+same weighted q-method, outlier rejection and residual check (`finalize`, §8), and
+needs only 4 stars.
+
+**Failure behaviour.** If the prediction is wrong by more than the window margin, the
+stars fall outside their windows. Too few windows then pass the SNR test, or the fit is
+inconsistent, and tracking reports failure instead of a wrong attitude (ST-15: a 1°
+prediction error never produced an accepted attitude worse than 60″). The caller then
+falls back to lost-in-space identification ("REACQUIRE").
+
+**Output.** The same structure as `identify` with `mode: 'track'`, plus `detections`
+(per window: `u, v, flux, snr, sigmaPx, window, cat`) and `windows` (all measured
+windows with their SNR, drawn as rectangles on the sensor frame).
+
+| Option | Default | Meaning |
+| :--- | :---: | :--- |
+| `omega` | `[0, 0, 0]` | Gyro body rate (rad/s), used for the streak windows |
+| `windowMarginPx` | 5 | Acquisition margin around the predicted streak |
+| `refineMarginPx` | ⌈3σ_PSF⌉ = 3 | Refinement margin |
+| `minSnr` | 6 | Minimum window SNR |
+| `maxWindows` | 25 | Brightest predicted stars measured |
+| `minMatches` | 4 | Stars needed for a tracking solution |
+| `background`, `noise` | estimated | Reuse the frame statistics from `detectStars` |
+
+Measured trade-off ([§10.5](#105-angular-rate-sweep-motion-blur-and-tracking)):
+tracking keeps a 100 % solution rate up to 10°/s, where lost-in-space falls to about
+10 %. When static, its accuracy is somewhat lower than lost-in-space, because the
+unthresholded windows include more background noise and occasionally the light of a
+neighbouring star. Real trackers show the same trade-off.
 
 ---
 
@@ -566,8 +787,9 @@ $$K = \begin{bmatrix} B + B^T - \sigma I_3 & \mathbf{z} \\ \mathbf{z}^T & \sigma
 
 so the optimal quaternion is the **eigenvector of $K$ with the largest eigenvalue**
 $\lambda_{\max}$, and $L_{\min} = \sum w_i - \lambda_{\max}$. The implementation
-(`solveWahba`) uses unit weights and solves the eigenproblem with the cyclic **Jacobi
-rotation** method. That method is unconditionally stable for symmetric matrices and
+(`solveWahba`) uses the weights $w_i = 1/\sigma_{\star,i}^2$ from the per-star centroid
+uncertainty (§6.4.1). Faint or motion-blurred stars therefore cannot dominate the
+solution. The eigenproblem is solved with the cyclic **Jacobi rotation** method. That method is unconditionally stable for symmetric matrices and
 needs 4.2 sweeps on average (maximum 5, measured over 2,000 noisy 10-star problems)
 to drive the off-diagonal norm below $10^{-30}$. The quaternion is normalised and its sign fixed to $q_4 \ge 0$.
 ST-05 verifies exact recovery ($< 10^{-9}$ rad) from 2–7 noiseless vectors.
@@ -593,10 +815,11 @@ The implemented **subset-consistency** test avoids all three problems:
 
 ```
 while |matches| > minInliers (4):
-    for each match n:  fit attitude A_n to matches \ {n};  rms_n = rms residual of that subset
-    n* = argmin rms_n                       # removing n* leaves the most self-consistent set
+    for each match n:  fit A_n (weighted) to matches \ {n}
+                       score_n = sqrt(mean((residual_i / σ_i)²)) over that subset
+    n* = argmin score_n                     # removing n* leaves the most self-consistent set
     d  = angle(A_{n*} r_{n*}, b_{n*})       # how far the clean subset predicts star n*
-    if d ≤ 0.4 px: break                    # n* is consistent -> no outlier
+    if d ≤ max(0.4 px, 4 σ_{n*}): break     # n* is consistent -> no outlier
     reject n*
 ```
 
@@ -609,10 +832,33 @@ attitude within 1″ of the truth.
 
 ### 8.3 Final Consistency Check
 
-The solution is accepted only if the rms residual of the inliers is $\le 0.6$ px.
-Otherwise `identify` reports `fit residual … too large`. The output includes the
-quaternion, the inlier list with per-star residuals, the rejected stars with their
-predicted offsets, and `residualRms`.
+The solution is accepted only if the rms residual of the inliers is at most
+$\max(0.6\ \text{px},\ 3\cdot\text{rms}(\sigma_{\star,i}))$. The second term admits
+blurred frames whose stars are legitimately less precise. Otherwise `identify` reports
+`fit residual … too large`. The output includes the quaternion, the covariance (§8.4),
+the inlier list with per-star residuals and σ, the rejected stars with their predicted
+offsets, and `residualRms`.
+
+### 8.4 Attitude Covariance
+
+Every solution reports its expected accuracy, as flight trackers do. For inlier body
+vectors $\mathbf b_i$ with angular uncertainties $s_i = \sigma_{\star,i} \times$ pixel
+scale, the QUEST covariance (Shuster & Oh 1981) is
+
+$$P = \Big(\sum_i \frac{I_3 - \mathbf b_i\mathbf b_i^T}{s_i^2}\Big)^{-1}$$
+
+It is expressed in the body frame as the small-angle error vector
+$[\theta_x, \theta_y, \theta_z]$. The UI and the result report
+`covariance.sigmaCrossBoresight` $= \sqrt{P_{xx} + P_{yy}}$ and
+`covariance.sigmaRoll` $= \sqrt{P_{zz}}$ (`attitudeCovariance`).
+
+**Calibration.** The photon-noise σ alone under-predicted the errors (about 2×). With
+the 0.02 px systematic floor included in every $\sigma_\star$, the covariance is
+consistent with the measured errors without any further inflation
+(`SIGMA_INFLATION = 1.0`). For a calibrated Gaussian, |roll error|/σ is half-normal
+(median 0.67, p95 1.96), and cross-boresight error/σ has median 0.83 and p95 1.73.
+The measured values are in
+[§10.6](#106-covariance-consistency).
 
 ---
 
@@ -654,12 +900,22 @@ For stars spread uniformly over a square field of half-width $h = 7.5°$,
 $\rho_{\text{rms}} = h\sqrt{2/3} = 6.1° = 0.107$ rad.
 
 **Check against measurement (baseline, [§10.1](#101-accuracy-and-robustness)):**
-$\sigma_\star \approx 1.80''$ (measured fit rms) and $N \approx 13.8$ give
+$\sigma_\star \approx 1.76''$ (measured fit rms) and $N \approx 13.8$ give
 
 | | Prediction | Measured |
 | :--- | ---: | ---: |
-| Cross-boresight | $1.80/\sqrt{13.8} = 0.48''$ | mean 0.48″ |
-| Roll | $1.27/(0.107\cdot3.71) = 3.2''$ (rms) | mean 2.86″ (≈ 0.8 × rms for a half-normal) |
+| Cross-boresight | $1.76/\sqrt{13.8} = 0.47''$ | mean 0.44″ |
+| Roll | $1.24/(0.107\cdot3.71) = 3.1''$ (rms) | mean 2.51″ (≈ 0.8 × rms for a half-normal) |
+
+These closed-form estimates are the isotropic, equal-weight special case of the
+covariance in [§8.4](#84-attitude-covariance), which the solver computes per frame
+from the actual star positions and uncertainties.
+
+**Under motion blur** the per-star error becomes strongly anisotropic: large along
+the streak, small across it. A rotation about the image vertical axis makes the
+along-track errors of stars at different heights act like a rotation about the
+boresight. Roll accuracy therefore degrades fastest: at 4°/s the roll mean is 14″
+against 2.5″ static ([§10.5](#105-angular-rate-sweep-motion-blur-and-tracking)).
 
 The roll lever arm is only about 0.1 rad, which is why roll error is about 6× the
 pointing error. This is the well-known behaviour of single-head star trackers, and
@@ -673,26 +929,28 @@ mutually inclined.
 All numbers come from `node tools/benchmark_star_tracker.js 100 12345`: 100 attitudes
 per case, uniformly distributed on SO(3) (uniform boresight on the sphere, uniform
 roll), with the same seed for every case. "Solved" excludes degraded/false solutions.
+Sections 10.1–10.4 are static frames with lost-in-space identification. Section 10.5
+adds motion blur and tracking, and 10.6 checks the reported covariance.
 
 ### 10.1 Accuracy and Robustness
 
 | Case | Solved | Lost | False (>60″) | Cross-boresight mean / p95 [″] | Roll mean / p95 [″] | Detected / identified | Fit rms [″] |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Baseline** (15°, 100 ms, RN 10 e⁻, 30 hot px, V ≤ 5.5) | **100** | 0 | **0** | **0.48 / 0.92** | **2.86 / 6.93** | 22.8 / 13.8 | 1.80 |
-| FOV 8° | 35 | 65 | 0 | 0.39 / 1.58 | 4.65 / 10.69 | 7.2 / 6.5 | 0.97 |
-| FOV 10° | 63 | 37 | 0 | 0.43 / 0.83 | 4.32 / 9.11 | 11.1 / 7.8 | 1.05 |
-| FOV 20° | 100 | 0 | 0 | 0.50 / 1.16 | 1.99 / 5.11 | 29.4 / 23.1 | 2.50 |
-| FOV 25° | 100 | 0 | 0 | 0.49 / 1.03 | 1.78 / 4.53 | 29.5 / 28.4 | 2.82 |
-| ID catalog V ≤ 4.5 | 42 | 58 | 0 | 0.54 / 1.57 | 3.05 / 9.82 | 22.8 / 6.8 | 1.08 |
-| ID catalog V ≤ 5.0 | 86 | 14 | 0 | 0.48 / 0.99 | 3.11 / 7.89 | 22.8 / 8.7 | 1.25 |
-| ID catalog V ≤ 6.0 | 100 | 0 | 0 | 0.53 / 1.02 | 3.09 / 8.47 | 22.8 / 22.8 | 2.47 |
-| Exposure 20 ms | 100 | 0 | 0 | 1.65 / 3.10 | 11.10 / 28.08 | 22.0 / 13.8 | 6.20 |
-| Exposure 50 ms | 100 | 0 | 0 | 0.78 / 1.58 | 4.96 / 12.31 | 22.8 / 13.9 | 2.96 |
-| Exposure 400 ms | 100 | 0 | 0 | 0.23 / 0.56 | 1.46 / 6.00 | 22.8 / 13.8 | 0.89 |
-| Read noise 30 e⁻ | 100 | 0 | 0 | 0.93 / 1.83 | 5.83 / 15.01 | 22.8 / 13.8 | 3.44 |
-| Read noise 60 e⁻ | 100 | 0 | 0 | 1.62 / 3.10 | 10.65 / 26.93 | 22.1 / 13.8 | 5.98 |
-| Hot pixels 0 | 100 | 0 | 0 | 0.51 / 1.10 | 2.81 / 7.78 | 23.1 / 15.1 | 1.73 |
-| Hot pixels 300 | 100 | 0 | 0 | 0.52 / 1.32 | 3.41 / 10.37 | 22.3 / 13.6 | 1.82 |
+| **Baseline** (15°, 100 ms, RN 10 e⁻, 30 hot px, V ≤ 5.5) | **100** | 0 | **0** | **0.44 / 1.12** | **2.51 / 6.69** | 22.8 / 13.8 | 1.76 |
+| FOV 8° | 35 | 65 | 0 | 0.39 / 1.11 | 3.41 / 9.42 | 7.2 / 6.5 | 0.99 |
+| FOV 10° | 63 | 37 | 0 | 0.36 / 0.73 | 3.93 / 8.89 | 11.1 / 7.8 | 1.04 |
+| FOV 20° | 100 | 0 | 0 | 0.44 / 1.04 | 1.90 / 5.22 | 29.4 / 22.9 | 2.34 |
+| FOV 25° | 100 | 0 | 0 | 0.39 / 1.11 | 1.56 / 4.01 | 29.5 / 28.2 | 2.64 |
+| ID catalog V ≤ 4.5 | 42 | 58 | 0 | 0.53 / 1.08 | 3.49 / 14.08 | 22.8 / 6.9 | 1.09 |
+| ID catalog V ≤ 5.0 | 86 | 14 | 0 | 0.48 / 1.13 | 3.15 / 9.32 | 22.8 / 8.7 | 1.23 |
+| ID catalog V ≤ 6.0 | 100 | 0 | 0 | 0.42 / 1.04 | 2.30 / 5.20 | 22.8 / 22.8 | 2.44 |
+| Exposure 20 ms | 100 | 0 | 0 | 1.11 / 2.25 | 7.74 / 22.93 | 22.0 / 13.8 | 6.43 |
+| Exposure 50 ms | 100 | 0 | 0 | 0.63 / 1.39 | 4.25 / 11.39 | 22.8 / 13.8 | 2.98 |
+| Exposure 400 ms | 100 | 0 | 0 | 0.20 / 0.51 | 1.17 / 2.89 | 22.8 / 13.8 | 0.87 |
+| Read noise 30 e⁻ | 100 | 0 | 0 | 0.71 / 1.70 | 4.84 / 12.91 | 22.8 / 13.8 | 3.48 |
+| Read noise 60 e⁻ | 100 | 0 | 0 | 1.08 / 2.36 | 7.77 / 20.85 | 22.1 / 13.8 | 6.20 |
+| Hot pixels 0 | 100 | 0 | 0 | 0.42 / 0.91 | 2.44 / 8.01 | 23.1 / 14.9 | 1.68 |
+| Hot pixels 300 | 100 | 0 | 0 | 0.42 / 0.91 | 2.74 / 7.57 | 22.3 / 13.5 | 1.75 |
 
 **Interpretation:**
 
@@ -705,65 +963,133 @@ roll), with the same seed for every case. "Solved" excludes degraded/false solut
   against coverage in the same way.
 * **Accuracy is limited by noise.** Exposure and read noise change $\sigma_\star$ and
   scale the errors as predicted by [§9.2](#92-why-roll-is-less-accurate-than-pointing).
-  For example, 20 ms against 100 ms gives about 3.4× the error, close to the
+  For example, 20 ms against 100 ms gives about 2.5× the error, close to the
   shot-noise expectation $\sqrt5 \approx 2.2$ combined with the larger relative
   weight of the background.
 * **A wider FOV improves roll** (longer lever arm) but not pointing: the larger pixel
   scale cancels the larger number of stars.
 * **Hot pixels are harmless** up to at least 300 per frame.
+* **Effect of weighting (v2.1):** compared with the unweighted v2.0 solver
+  (cross-boresight 0.48″ / 0.92″, roll 2.86″ / 6.93″), the means improve (0.44″,
+  2.51″) and the roll p95 is unchanged (6.69″).
 
 ### 10.2 Timing
 
-Node.js, single thread (the browser is similar: render about 60–90 ms, detect about
-30–45 ms, identify 1–4 ms):
+Node.js, single thread (the browser is similar: render about 50–90 ms, detect about
+20–45 ms, identify 1–4 ms, tracking 2–9 ms):
 
 | Case | ID stars | Pairs | DB build [ms] | Render [ms] | Detect [ms] | Identify mean / max [ms] |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline | 2,851 | 153,300 | 38 | 34.0 | 13.7 | 0.53 / 2.8 |
-| FOV 8° | 2,851 | 45,938 | 15 | 37.4 | 14.1 | 0.70 / 4.1 |
-| FOV 25° | 2,851 | 392,152 | 87 | 36.9 | 14.2 | 1.36 / 3.8 |
-| ID catalog V ≤ 4.5 | 921 | 16,417 | 6 | 37.3 | 14.5 | 0.77 / 2.8 |
-| ID catalog V ≤ 6.0 | 5,044 | 474,841 | 107 | 36.2 | 13.5 | 0.95 / 3.0 |
+| Baseline | 2,851 | 153,300 | 39 | 38.3 | 18.4 | 0.70 / 3.1 |
+| FOV 8° | 2,851 | 45,938 | 16 | 40.0 | 16.3 | 0.82 / 4.6 |
+| FOV 25° | 2,851 | 392,152 | 82 | 38.1 | 16.1 | 1.52 / 6.0 |
+| ID catalog V ≤ 4.5 | 921 | 16,417 | 6 | 39.0 | 16.2 | 0.81 / 5.2 |
+| ID catalog V ≤ 6.0 | 5,044 | 474,841 | 111 | 41.5 | 17.4 | 1.31 / 9.4 |
 
 Rendering is dominated by noise generation for $10^6$ pixels, and detection by the
 full-frame spike filter and threshold pass. Identification is sub-millisecond on
 average because the first triangle of the brightest stars is almost always correct.
+Tracking (`track`) takes about 8 ms in Node, independent of the angular rate.
 
 ### 10.3 Centroid Accuracy and Completeness vs Magnitude
 
-Baseline sensor, 200 random frames; distances are to the true projected position.
+Baseline sensor, 200 random static frames; distances are to the true projected
+position.
 
 | V | Stars | Detected | Median error [px] | p95 error [px] | Signal [e⁻] | Peak pixel [e⁻] (approx.) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.0–0.5 | 8 | 100.0 % | 0.094 | 0.409 | 595,746 | 20,000 (sat.) |
-| 0.5–1.0 | 3 | 100.0 % | 0.023 | 0.033 | 375,890 | 20,000 (sat.) |
-| 1.0–1.5 | 15 | 100.0 % | 0.015 | 0.464 | 237,171 | 20,000 (sat.) |
-| 1.5–2.0 | 22 | 100.0 % | 0.004 | 0.012 | 149,645 | 20,000 (sat.) |
-| 2.0–2.5 | 39 | 100.0 % | 0.006 | 0.012 | 94,419 | 15,027 |
-| 2.5–3.0 | 89 | 100.0 % | 0.008 | 0.032 | 59,575 | 9,482 |
-| 3.0–3.5 | 99 | 100.0 % | 0.008 | 0.018 | 37,589 | 5,982 |
-| 3.5–4.0 | 220 | 100.0 % | 0.013 | 0.026 | 23,717 | 3,775 |
-| 4.0–4.5 | 425 | 99.8 % | 0.018 | 0.037 | 14,964 | 2,382 |
-| 4.5–5.0 | 705 | 99.7 % | 0.025 | 0.054 | 9,442 | 1,503 |
-| 5.0–5.5 | 1,187 | 99.4 % | 0.036 | 0.077 | 5,957 | 948 |
-| 5.5–6.0 | 2,261 | 99.7 % | 0.052 | 0.116 | 3,759 | 598 |
+| 0.0–0.5 | 8 | 100.0 % | 0.022 | 0.056 | 595,746 | 20,000 (sat.) |
+| 0.5–1.0 | 3 | 100.0 % | 0.010 | 0.011 | 375,890 | 20,000 (sat.) |
+| 1.0–1.5 | 15 | 100.0 % | 0.011 | 0.247 | 237,171 | 20,000 (sat.) |
+| 1.5–2.0 | 22 | 100.0 % | 0.005 | 0.008 | 149,645 | 20,000 (sat.) |
+| 2.0–2.5 | 39 | 100.0 % | 0.005 | 0.013 | 94,419 | 15,027 |
+| 2.5–3.0 | 89 | 100.0 % | 0.007 | 0.031 | 59,575 | 9,482 |
+| 3.0–3.5 | 99 | 100.0 % | 0.008 | 0.020 | 37,589 | 5,982 |
+| 3.5–4.0 | 220 | 100.0 % | 0.014 | 0.030 | 23,717 | 3,775 |
+| 4.0–4.5 | 425 | 99.8 % | 0.018 | 0.039 | 14,964 | 2,382 |
+| 4.5–5.0 | 705 | 99.3 % | 0.024 | 0.054 | 9,442 | 1,503 |
+| 5.0–5.5 | 1,187 | 99.1 % | 0.036 | 0.077 | 5,957 | 948 |
+| 5.5–6.0 | 2,261 | 99.6 % | 0.052 | 0.115 | 3,759 | 598 |
 
 * **Faint end:** the error grows roughly as $1/\text{SNR}$; at $V \approx 6$ the SNR is
   about 50. Completeness stays above 99 %, so the detection limit lies fainter than
   the catalog limit.
-* **Bright end:** saturation flattens the core. The median error stays small, but the
-  p95 rises to about 0.4 px for $V < 1.5$. Close bright pairs and blends contribute to
-  the tail. The outlier rejection of [§8.2](#82-refinement-and-outlier-rejection-finalize)
-  absorbs these cases.
-* The residual misses (0.2–0.6 %) are mainly close pairs that merge into a single
+* **Bright end:** saturation flattens the core. The centroid window now grows with the
+  blob (§6.4) and covers the whole saturated spot. Compared with v2.0 the bright-star
+  errors fell (V 0–0.5 median 0.094 → 0.022 px, p95 0.41 → 0.06 px). The remaining
+  tail (p95 0.25 px for V 1.0–1.5) comes from close bright pairs and blends, which the
+  saturation σ floor and the outlier rejection of
+  [§8.2](#82-refinement-and-outlier-rejection-finalize) handle.
+* The residual misses (0.2–0.9 %) are mainly close pairs that merge into a single
   blob.
 
 ### 10.4 Identification Search Effort
 
 Over 200 baseline frames: on average **1.7 hypotheses** (maximum 6) were verified and
 **1.0 triangle** was examined. The very first triangle of the three brightest stars
-was always used. Outlier rejection removed at least one star in 7 of 200 frames
-(3.5 %).
+was always used. Outlier rejection removed at least one star in 9 of 200 frames
+(4.5 %).
+
+### 10.5 Angular Rate Sweep (Motion Blur and Tracking)
+
+Baseline sensor (15°, 100 ms exposure), 100 random attitudes per rate. The tracking
+prediction is the attitude 0.5 s earlier, propagated with a gyro rate that has a
+uniform ±0.01°/s error per axis. "Gross" counts solutions with an error above 0.1°.
+
+| Rate | Mean streak [px] | LIS solved | LIS gross | LIS cross-bs / roll mean [″] | Track solved | Track gross | Track cross-bs / roll mean [″] | Roll err/σ median (LIS / track) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0°/s | 0.0 | 100 | 0 | 0.39 / 2.67 | 100 | 0 | 0.52 / 3.28 | 0.53 / 0.50 |
+| 1°/s cross-boresight | 6.8 | 100 | 0 | 0.58 / 3.90 | 100 | 0 | 0.81 / 4.82 | 0.58 / 0.52 |
+| 2°/s cross-boresight | 13.7 | 100 | 0 | 1.02 / 6.80 | 100 | 0 | 1.29 / 8.66 | 0.65 / 0.66 |
+| 3°/s cross-boresight | 20.5 | 98 | 0 | 1.35 / 8.42 | 100 | 0 | 1.96 / 12.00 | 0.56 / 0.58 |
+| 4°/s cross-boresight | 27.3 | 98 | 0 | 1.99 / 14.25 | 100 | 0 | 2.62 / 16.88 | 0.70 / 0.65 |
+| 6°/s cross-boresight | 41.0 | **57** | 0 | 1.87 / 16.49 | **100** | 0 | 3.75 / 29.75 | 0.54 / 0.68 |
+| 8°/s cross-boresight | 54.7 | **37** | 0 | 2.79 / 16.85 | **99** | 0 | 5.01 / 45.41 | 0.49 / 0.66 |
+| 10°/s cross-boresight | 68.4 | **23** | 0 | 2.57 / 19.30 | **98** | 1* | 7.26 / 53.60 | 0.67 / 0.65 |
+| 20°/s roll | 16.7 | 98 | 0 | 1.15 / 8.67 | 100 | 0 | 1.36 / 11.63 | 0.70 / 0.66 |
+
+\* The single "gross" tracking solution at 10°/s is **not a misidentification**. All 5
+inlier stars are the correct catalog stars. Their streak centroids were off by about
+1 px along the 68 px streaks (σ★ 0.6–0.95 px), which produced a 396″ roll error.
+The covariance reported σ_roll = 199″ for that frame, so the error was 2σ and the
+solution correctly declared itself imprecise.
+
+**Interpretation:**
+
+* **Lost-in-space limit about 4°/s** with this sensor. Beyond that, the faint streaks
+  break up (fragment rejection, §6.3.2) or fall below the threshold, and fewer than
+  5 identifiable stars remain. At 4°/s the "lost" rate is about 3 % (2.3–3.7 % over
+  5 seeds × 300 attitudes). A single 100-attitude run, such as the UI's Monte Carlo
+  button, can show anywhere from about 2 % to 10 % because of sampling.
+* **Tracking extends the usable rate to at least 10°/s**, with ≥ 98 % solutions and no
+  misidentification. The ROI windows integrate the whole predicted streak without a
+  threshold.
+* **Accuracy degrades roughly linearly with rate** in both modes, mainly in roll, as
+  the along-track centroid noise grows with the streak length (§9.2). Tracking is
+  slightly less precise than lost-in-space at the same rate: it uses fainter stars
+  that lost-in-space cannot detect, and its unthresholded windows include more
+  background. In exchange it has a far higher availability.
+* **The covariance stays calibrated at every rate** (the roll err/σ median is
+  0.49–0.70; the ideal is 0.67), so a downstream filter can weight each solution
+  correctly.
+
+### 10.6 Covariance Consistency
+
+`node tools/benchmark_star_tracker.js 100 12345 cov`: error divided by the reported
+1σ (§8.4).
+
+| Solver | Rate | Solved | Cross-bs/σ median / p95 / >3σ | Roll/σ median / p95 / >3σ |
+| :--- | :--- | ---: | ---: | ---: |
+| Lost-in-space | 0°/s | 100 | 0.53 / 1.33 / 0 % | 0.40 / 1.49 / 0 % |
+| Lost-in-space | 3°/s | 99 | 0.74 / 1.85 / 0 % | 0.73 / 2.15 / 0 % |
+| Tracking | 0°/s | 100 | 0.62 / 1.74 / 0 % | 0.55 / 1.61 / 0 % |
+| Tracking | 3°/s | 100 | 0.65 / 1.73 / 0 % | 0.61 / 1.79 / 0 % |
+| Tracking | 8°/s | 100 | 0.71 / 2.17 / 0 % | 0.59 / 2.28 / 2 % |
+| *Ideal Gaussian* | | | *0.83 / 1.73 / 0.01 %* | *0.67 / 1.96 / 0.3 %* |
+
+The reported σ is slightly conservative for static frames (medians 0.40–0.62) and
+very close to ideal under blur. Errors beyond 3σ are rare (at most 2 %), so the
+covariance can safely gate solutions or weight them in a Kalman filter.
 
 ---
 
@@ -779,6 +1105,12 @@ was always used. Outlier rejection removed at least one star in 7 of 200 frames
 | Saturated bright star | Flat core, larger centroid scatter | Robust background; outlier rejection; brightest stars are a minority of inliers | §10.3 |
 | Sparse sky region | Fewer than 5 identifiable stars | Report LOST with a reason, never guess | §10.1 (FOV 8°, V ≤ 4.5) |
 | Very short exposure / high read noise | Larger centroid noise | Accuracy degrades gracefully; identification unaffected down to 20 ms or 60 e⁻ | §10.1 |
+| Coherently displaced streak fragments | A translated copy of the star pattern identifies the right stars at the wrong position; 0.2° error at 6°/s with a tiny residual | Moment-based streak length; fragments < 60 % of the frame's streak are not used | §6.3.2; 0 errors > 0.1° in 1,470 blurred LIS trials |
+| Long faint streaks | Along-track centroid noise of 0.3–1.5 px | Per-star σ, weighted q-method, σ-aware gates and outlier test; covariance reports the degradation | §10.5–10.6 |
+| Bright stars over-weighted | Photon σ ≈ 0.005 px makes the real 0.01–0.02 px systematic errors dominate (static roll p95 10″) | 0.02 px systematic σ floor | §6.4.1 table |
+| Blur beyond the LIS limit | Too few detectable stars, so lost-in-space fails (23 % at 10°/s) | Tracking mode with ROI windows (≥ 98 % at 10°/s) | §10.5; ST-16 |
+| Wrong tracking prior | ROI windows miss the stars | SNR test and residual check make tracking fail instead of being wrong; fall back to LIS | ST-15 (1° prior error) |
+| Prior drift in closed loop | Errors could accumulate frame to frame | Each frame is re-solved absolutely from the stars; the prior only places the windows | ST-17 (20 frames, < 30″) |
 
 ---
 
@@ -797,9 +1129,12 @@ was always used. Outlier rejection removed at least one star in 7 of 200 frames
 | Read Noise | 0–80 e⁻, default 10 e⁻ | Detector noise |
 | Hot Pixels | 0–400, default 30 | Injected spikes per frame |
 | ID Catalog Limit | V ≤ 4.0–6.0, default 5.5 | Identification catalog size (rebuilds the database) |
+| Angular Rate | 0–10°/s, step 0.1, default 0 | Body rate during the exposure (motion blur) and for auto-slew |
+| Rate axis | Cross-boresight (default) / Roll | Rotation about the image vertical axis (horizontal streaks) or about the boresight (arcs) |
+| 🎯 Tracking Mode (ROI) | toggle, default ON | Use tracking (§7.6) when a previous solution exists; otherwise, or on failure, lost-in-space |
 | 📸 Capture & Solve | — | Renders a new frame (new noise realisation) and solves it |
-| 🛰️ Auto Slew & Track | toggle | RA +2°/s, roll +3°/s, Dec oscillating; capture and solve every 0.5 s (no motion blur yet) |
-| 📊 Monte Carlo | — | 100 random attitudes with seed 12345 and the current sensor settings, run in chunks of 4 per tick so the UI stays responsive |
+| 🛰️ Auto Slew & Track | toggle | Propagates the true attitude with the body rate (set to 2°/s if it was 0), advancing simulation time; capture and solve every 0.5 s. With tracking on, this is a closed acquisition → tracking loop |
+| 📊 Monte Carlo | — | 100 random attitudes (seed 12345) with the current sensor and rate settings. Reports lost-in-space **and** tracking (gyro-propagated 0.5 s prior) success and accuracy. Runs in chunks of 4 per tick so the UI stays responsive |
 
 Sliders update the 3D view continuously **while dragging**; the capture runs when the
 slider is **released**.
@@ -824,6 +1159,10 @@ slider is **released**.
   number; labels on the 10 brightest).
 * **Amber circle:** detected but not identified (fainter than the ID catalog, a
   rejected outlier, or the solve failed).
+* **Cyan rectangles (tracking only):** the ROI windows that were measured; the circles
+  are then the window centroids.
+* Motion blur is visible as streaks. At high rates, faint streaks are near the noise
+  floor of the display stretch.
 * **Cross:** boresight. **N / E arrows:** north and east directions from the true
   attitude.
 
@@ -831,15 +1170,18 @@ slider is **released**.
 
 | Field | Meaning |
 | :--- | :--- |
-| Status | `ATTITUDE SOLVED · N STARS`, `DEGRADED / FALSE (x″ off)`, or `LOST · reason` |
+| Status | `ATTITUDE SOLVED · N STARS`, `DEGRADED / FALSE (x″ off)` (error > 60″ against the truth), or `LOST · reason` |
+| Solver | `LOST-IN-SPACE`, `TRACKING (ROI)` or `REACQUIRE (track: reason)` |
 | True α / δ / roll | Attitude used to render the frame |
 | Est. α / δ / roll | Solved attitude |
-| Cross-boresight err / Roll err | §9.1 |
+| Cross-boresight err / Roll err | Actual errors against the truth (§9.1) |
+| Predicted 1σ (xb / roll) | Covariance from the solution itself (§8.4), with no knowledge of the truth |
+| Streak length | Mean true streak length of the stars in view |
 | Stars detected / ID'd | Detections kept (≤ 30) / inliers used in the solution |
 | Fit residual (rms) | In arcsec and pixels; about 0.03–0.1 px is nominal |
 | Pixel scale | Arcsec per pixel at the centre |
 | Render / detect / ID | Stage timings in ms; `+db` appears when the database was rebuilt |
-| Monte Carlo | Success / lost / false counts, mean and p95 errors, ID time, and the settings used |
+| Monte Carlo | Lost-in-space: solved / lost / > 60″ counts, mean and p95 errors. Tracking: solved and mean errors. ID time, and the settings used |
 
 ---
 
@@ -856,6 +1198,8 @@ arrays of three row arrays, and angles are in radians unless named `…Deg`.
 | `attitudeFromPointing` | `(raDeg, decDeg, rollDeg) → A` | §3.4 |
 | `pointingFromAttitude` | `(A) → {ra, dec, roll}` (deg) | Inverse of the above |
 | `quatToMatrix` | `(q) → A` | Scalar-last Shuster convention |
+| `rotationMatrix` | `(theta) → R` | Rodrigues; `theta` = axis × angle (rad) |
+| `propagateAttitude` | `(A, omega, dt) → A(t)` | $R(-\boldsymbol\omega\,dt)\,A$ (§5.6) |
 | `attitudeErrorAngle` | `(Aest, Atrue) → θ` | Total error |
 | `attitudeErrorComponents` | `(Aest, Atrue) → {total, crossBoresight, roll, vector}` | §9.1 |
 | `buildCatalog` | `(STAR_CATALOG, maxMag) → cat` | §4.3 |
@@ -865,12 +1209,16 @@ arrays of three row arrays, and angles are in radians unless named `…Deg`.
 | `project` / `unproject` | `(cam, b) → {u, v} \| null` / `(cam, u, v) → b` | §5.1 |
 | `starsInView` | `(cat, cam, A, margin=0) → [{index, u, v, mag}]` | Truth positions |
 | `makeRng` | `(seed) → rng()`, plus `rng.gauss()` | mulberry32 + Box–Muller |
-| `renderImage` | `(cat, cam, A, rng) → {image: Float32Array, truthStars}` | §5.3–5.4 |
-| `detectStars` | `(image, W, H, opts) → {stars, background, noise, threshold, hotPixelsRemoved}` | Options: `kSigma=5, minPixels=3, maxStars=30, window=3, edgeMargin=4, spikeRatio=3, inPlace=false` |
+| `renderImage` | `(cat, cam, A, rng, {omega}?) → {image: Float32Array, truthStars}` | §5.3–5.6; `A` is the mid-exposure attitude; `truthStars[i].streakPx` |
+| `estimateBackground` | `(image) → {background, noise}` | Median / MAD (§6.1) |
+| `detectStars` | `(image, W, H, opts) → {stars, background, noise, threshold, hotPixelsRemoved, streakPx, fragmentsRejected}` | Options: `kSigma=5, minPixels=3, maxStars=30, window=3, edgeMargin=4, spikeRatio=3, saturationLevel (inferred), saturatedSigmaPx=0.15, systematicSigmaPx=0.02, fragmentRatio=0.6, inPlace=false` |
 | `buildPairDatabase` | `(cat, maxAngle, bins=4096) → db` | §7.2 |
 | `pairsInRange` | `(db, angle, tol) → pairIndex[]` | |
 | `solveWahba` | `(bodyVecs, refVecs, weights?) → {A, q, loss}` | §8.1 |
-| `identify` | `(detections, cam, cat, db, opts) → result` | §7.4–7.5, §8.2–8.3 |
+| `attitudeCovariance` | `(bodyVecs, sigmasRad) → {P, sigmaCrossBoresight, sigmaRoll}` | §8.4 |
+| `matchToPrediction` | `(detections, cam, cat, A, radiusPx, sigmaScale=4, maxRadiusPx=6) → matches` | Gated nearest-neighbour association (§7.4) |
+| `identify` | `(detections, cam, cat, db, opts) → result` | Lost-in-space, §7.4–7.5, §8 |
+| `track` | `(image, cam, cat, Apred, opts) → result` | Tracking mode, §7.6 |
 
 Minimal end-to-end example (Node):
 
@@ -891,6 +1239,23 @@ const sol = T.identify(det.stars, cam, idCat, db);
 if (sol.ok) {
   const e = T.attitudeErrorComponents(sol.A, A);
   console.log(T.pointingFromAttitude(sol.A), e.crossBoresight / T.ARCSEC, e.roll / T.ARCSEC);
+  console.log('predicted 1-sigma roll [arcsec]:', sol.covariance.sigmaRoll / T.ARCSEC);
+}
+```
+
+Tracking a slewing spacecraft (closed loop, as in ST-17):
+
+```js
+const omega = [0, 4 * T.DEG, 0];                  // 4 deg/s cross-boresight
+let truth = A, est = sol.A;                        // acquired by lost-in-space
+for (let k = 0; k < 10; k++) {
+  truth = T.propagateAttitude(truth, omega, 0.5);  // spacecraft moves for 0.5 s
+  const gyro = omega;                              // (add gyro noise/bias here)
+  const pred = T.propagateAttitude(est, gyro, 0.5);
+  const frame = T.renderImage(sky, cam, truth, T.makeRng(k), { omega });
+  const t = T.track(frame.image, cam, idCat, pred, { omega: gyro });
+  if (!t.ok) break;                                // -> fall back to identify()
+  est = t.A;
 }
 ```
 
@@ -898,8 +1263,9 @@ if (sol.ok) {
 
 ## 14. Verification
 
-Run with `npm test` (Node 18+, no dependencies). The whole suite, including the CRTBP
-tests, takes about 20 s.
+Run with `npm test` (Node 18+, no dependencies; also run by GitHub Actions on Node 18
+and 22 for every push and pull request). The whole suite, including the CRTBP tests,
+takes about 30 s.
 
 | ID | Test | Acceptance criterion |
 | :---: | :--- | :--- |
@@ -915,11 +1281,18 @@ tests, takes about 20 s.
 | ST-10 | Blend rejection | 10 fields with exactly 5 stars, one displaced 1 px: the displaced star is rejected; error < 1″ |
 | ST-11 | Edge exclusion | A spot 1.2 px from the edge is discarded; an interior spot is centroided within 0.05 px |
 | ST-12 | Sparse configurations | FOV 8° / V ≤ 5.5, FOV 15° / V ≤ 4.5, FOV 15° / V ≤ 5.0 (100 attitudes each): no solution with error > 60″ |
+| ST-13 | Attitude kinematics | `propagateAttitude` matches $\dot{\mathbf b} = -\boldsymbol\omega\times\mathbf b$ (finite difference, 1e-5); forward/back returns within $10^{-12}$; stays orthonormal |
+| ST-14 | Streak centroids | At 1°/s the streak is 6–8 px; the mean along-track error is < 0.02 px (no bias toward either end); the median \|error\| is < 0.1 px |
+| ST-15 | Tracking prior handling | A 0.05° prior error converges to < 20″ (20 attitudes); a 1° prior error never yields an accepted attitude worse than 60″ |
+| ST-16 | Tracking vs LIS at 6°/s | Tracking ≥ 95 % solved and more than LIS; no misidentification in either mode (every window measures its predicted star within 5 px) |
+| ST-17 | Closed-loop tracking | 20 frames at (0.5, 2, 1)°/s with a gyro error of ±0.01°/s, each prior taken from the previous estimate: all tracked, error < 30″, no drift |
+| ST-18 | Covariance consistency | 60 frames at 0–2°/s: the roll err/σ median is in (0.35, 1.0); the cross-boresight err/σ median is in (0.4, 1.2); ≤ 5 % beyond 3σ; roll is the weak axis |
 
-ST-10 to ST-12 are regression tests for defects found while writing this document
-(§6.3, §8.2). Before those fixes, the benchmark showed 1 degraded solution in each of
-three sparse configurations (errors of 72–104″, caused by a blended star and an edge
-star).
+ST-10 to ST-12 are regression tests for defects found while writing version 2.0 of this
+document (§6.3, §8.2). Before those fixes, the benchmark showed 1 degraded solution in
+each of three sparse configurations (errors of 72–104″, caused by a blended star and an
+edge star). ST-12 also caught the missing saturation floor during version 2.1 work
+(61.6″).
 
 ---
 
@@ -927,14 +1300,14 @@ star).
 
 | Area | Current state | Planned (phase 2) |
 | :--- | :--- | :--- |
-| Dynamics | Static frames; auto-slew only moves the attitude between frames | Motion blur from the angular rate during the exposure; maximum trackable rate |
-| Operating modes | Lost-in-space only | **Tracking mode**: predict star positions from the previous attitude and gyro rate, identify by local search, and reacquire when lost |
+| Dynamics | ✅ Constant-rate motion blur (v2.1). Rate limits measured: LIS about 4°/s, tracking ≥ 10°/s (§10.5) | Rate changes within an exposure (jitter); rolling-shutter readout |
+| Operating modes | ✅ Lost-in-space + ROI tracking with reacquisition (v2.1) | Gyro **bias** estimation; tracking-loss statistics over long slews; ID from a partial prior ("attitude-aided" mode) |
 | Optics | Ideal pinhole, constant Gaussian PSF | Radial distortion and its calibration; field-dependent PSF; colour (B−V) effects |
 | Stray light | None | Sun, Earth and Moon exclusion angles; background gradients; planets as false stars |
 | Astrometry | Catalog positions as-is | Proper motion to the observation epoch, annual aberration (up to 20.5″), parallax |
-| Estimation | Single-frame q-method | Time series with a gyro-aided Kalman filter (MEKF); covariance output (QUEST $P = (\sum w_i (I - \mathbf{b}_i\mathbf{b}_i^T))^{-1}$) |
+| Estimation | ✅ Weighted single-frame q-method with calibrated covariance (v2.1) | Time series with a gyro-aided multiplicative extended Kalman filter (MEKF), using the per-frame covariance |
 | Multi-head | One camera | Two or three heads for uniform 3-axis accuracy (§9.2) |
-| Performance | Main thread, about 50–100 ms per frame in the browser | Web Worker when served over HTTP; region-of-interest readout in tracking mode |
+| Performance | Main thread, about 50–100 ms per frame in the browser; tracking measures only ROI windows, but the full frame is still rendered for display | Web Worker when served over HTTP; render only the ROI windows in tracking mode |
 
 ---
 

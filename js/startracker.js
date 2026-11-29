@@ -406,6 +406,14 @@
    * each blob's peak. Blobs smaller than minPixels (hot pixels, cosmic rays)
    * are rejected.
    */
+  /**
+   * Systematic centroid-error floor (px), added in quadrature to the
+   * photon-noise sigma. Chosen by benchmark: 0.02 px minimises the static
+   * roll-error tail (p95 10.0" -> 6.7") while keeping the benefit of
+   * down-weighting long, faint streaks.
+   */
+  const SYSTEMATIC_SIGMA_PX = 0.02;
+
   /** Robust background (median) and noise (1.4826 MAD) from a ~20k pixel subsample. */
   function estimateBackground(img) {
     const sample = [];
@@ -438,6 +446,7 @@
       saturationLevel = cnt >= 2 ? mx : Infinity;
     }
     const saturatedSigmaPx = opts.saturatedSigmaPx ?? 0.15;
+    const systematicSigmaPx = opts.systematicSigmaPx ?? SYSTEMATIC_SIGMA_PX;
 
     const { background: median, noise: sigma } = estimateBackground(img);
     const thr = median + kSigma * sigma;
@@ -575,7 +584,11 @@
           vv += pv * (y + 0.5 - v) ** 2;
         }
       }
-      let sigmaPx = Math.sqrt((vu + vv) / (2 * sw * sw));
+      // Photon/read-noise term plus a systematic floor (blends with faint
+      // neighbours, window truncation): without the floor the brightest
+      // stars (photon sigma ~0.005 px) get ~40x the weight of faint ones and
+      // their real ~0.01-0.02 px errors dominate the roll tail.
+      let sigmaPx = Math.hypot(Math.sqrt((vu + vv) / (2 * sw * sw)), systematicSigmaPx);
       const saturated = peakVal >= 0.98 * saturationLevel;
       if (saturated) sigmaPx = Math.max(sigmaPx, saturatedSigmaPx);
       out.push({
@@ -838,12 +851,13 @@
   const DEFAULT_SIGMA_PX = 0.05;
 
   /**
-   * Calibration of the photon-noise centroid sigma for the attitude
-   * covariance: the propagated sigma ignores PSF/window truncation,
-   * background-estimate error and blends, and under-predicts the measured
-   * centroid scatter by about this factor (tools/benchmark_star_tracker.js).
+   * Optional scale factor on the centroid sigmas used for the attitude
+   * covariance. With the systematic floor (SYSTEMATIC_SIGMA_PX) included in
+   * every sigma, the covariance is already consistent with the measured
+   * errors (error/sigma medians 0.5-0.7 vs 0.67 ideal for roll, <= 2 % above
+   * 3 sigma; tools/benchmark_star_tracker.js), so no inflation is applied.
    */
-  const SIGMA_INFLATION = 1.2;
+  const SIGMA_INFLATION = 1.0;
 
   /**
    * Attitude error covariance (QUEST / Shuster): for unit body vectors b_i
@@ -1006,7 +1020,7 @@
           vv += pv * (y + 0.5 - m.v) ** 2;
         }
       }
-      let sigmaPx = Math.sqrt((vu + vv) / (2 * m.F * m.F));
+      let sigmaPx = Math.hypot(Math.sqrt((vu + vv) / (2 * m.F * m.F)), SYSTEMATIC_SIGMA_PX);
       // Same saturation floor as detectStars: flat saturated cores bias the
       // centroid beyond the photon-noise estimate.
       if (peakVal >= 0.98 * cam.fullWell) sigmaPx = Math.max(sigmaPx, saturatedSigmaPx);

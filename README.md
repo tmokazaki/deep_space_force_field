@@ -53,13 +53,15 @@ Driven entirely by procedural GLSL shaders and real-time raycasting:
 
 ---
 
-### Mode 3: Star Tracker Simulation (Lost-in-Space Attitude Determination)
+### Mode 3: Star Tracker Simulation (Lost-in-Space and Tracking Attitude Determination)
 Full spacecraft star tracker pipeline on the real sky (5,044 Hipparcos stars, $V \le 6$):
 * **Synthetic Sensor Frames**: 1024×1024 detector, pinhole optics, pixel-integrated Gaussian PSF, shot/read noise, saturation and hot pixels, shown with north/east compass and labelled stars.
 * **Centroiding**: Robust background estimation, hot-pixel suppression, blob labelling and sub-pixel centroids (median error < 0.1 px).
 * **Star Identification**: Triangle pattern matching against a k-vector style pair database with handedness check, verified against the full field (mirror fields rejected).
-* **Attitude Estimation**: Davenport q-method with outlier rejection; true vs. estimated attitude, cross-boresight / roll errors in arcseconds.
-* **3D View & Analysis**: Spacecraft with tracker FOV pyramid on the celestial sphere, identified stars highlighted, auto slew & track, and a 100-attitude Monte Carlo campaign (100 % success, ~0.5″ cross-boresight at default settings).
+* **Motion Blur**: Body angular rate (0–10°/s, cross-boresight or roll) smears stars into streaks during the exposure; streak length measured from blob moments, broken streak fragments rejected.
+* **Tracking Mode (ROI)**: After acquisition, star positions are predicted from the previous solution and the gyro rate and measured in small windows around the predicted streaks, with automatic fallback to lost-in-space. Keeps ≥ 98 % availability up to 10°/s, where lost-in-space drops to 23 %.
+* **Attitude Estimation**: Weighted Davenport q-method (per-star centroid σ) with outlier rejection and a calibrated attitude covariance (predicted 1σ); true vs. estimated attitude, cross-boresight / roll errors in arcseconds.
+* **3D View & Analysis**: Spacecraft with tracker FOV pyramid on the celestial sphere, identified stars and ROI windows highlighted, closed-loop auto slew & track, and a 100-attitude Monte Carlo campaign comparing lost-in-space and tracking (100 % success, ~0.44″ cross-boresight at rest with default settings).
 
 ---
 
@@ -92,13 +94,14 @@ Then visit `http://localhost:8000` in your web browser.
 | **Target & Fire Torpedo** (Mode 2) | Click anywhere on the Force Field or space |
 | **Inspect Lagrange Point** (Mode 1) | Hover mouse over any $L_1 \dots L_5$ marker |
 | **Point the Star Tracker** (Mode 3) | RA / Dec / Roll sliders or target buttons; capture runs on release |
+| **Slew / Track** (Mode 3) | Angular Rate slider + axis, Tracking Mode toggle, Auto Slew & Track |
 | **Audio FX** | Toggle `Audio FX` button in top bar |
 
 ---
 
 ## 🧪 Tests
 
-The CRTBP physics core (`js/crtbp.js`) and the star tracker core (`js/startracker.js`) are dependency-free modules shared by the browser app and the Node test suite. The suite runs 21 automated tests (about 20 s): `VER-01` .. `VER-07`, `CRT-01/02` and `INT-01` .. `INT-03` for the CRTBP (Lagrange points, gradient residuals, Jacobi-constant conservation, integrator convergence order), and `ST-01` .. `ST-12` for the star tracker (frames, camera model, centroiding, hot pixels, q-method, lost-in-space accuracy, mirror/blend/edge rejection, sparse-sky safety). Test IDs match the verification matrices in `docs/`:
+The CRTBP physics core (`js/crtbp.js`) and the star tracker core (`js/startracker.js`) are dependency-free modules shared by the browser app and the Node test suite. The suite runs 27 automated tests (about 30 s): `VER-01` .. `VER-07`, `CRT-01/02` and `INT-01` .. `INT-03` for the CRTBP (Lagrange points, gradient residuals, Jacobi-constant conservation, integrator convergence order), and `ST-01` .. `ST-18` for the star tracker (frames, camera model, centroiding, hot pixels, q-method, lost-in-space accuracy, mirror/blend/edge rejection, sparse-sky safety, attitude kinematics, streak centroids, tracking mode, closed-loop tracking, covariance consistency). GitHub Actions runs the suite on Node 18 and 22 for every pull request. Test IDs match the verification matrices in `docs/`:
 
 ```bash
 npm test   # requires Node.js 18+
@@ -132,7 +135,8 @@ Comprehensive theoretical formulations, derivations, accuracy specifications, an
    * Detection and centroiding (robust background, hot-pixel suppression, edge exclusion) with measured accuracy vs magnitude.
    * k-vector pair database, triangle identification with handedness check, chance-coincidence analysis.
    * Davenport q-method, subset-consistency outlier rejection, accuracy theory (pointing vs roll) checked against measurement.
-   * Parameter sweeps (FOV, catalog limit, exposure, read noise, hot pixels), failure modes, UI guide, API reference, test matrix and roadmap.
+   * Motion blur, ROI tracking mode, weighted solution and calibrated covariance.
+   * Parameter sweeps (FOV, catalog limit, exposure, read noise, hot pixels), angular-rate sweep (lost-in-space vs tracking), covariance consistency, failure modes, UI guide, API reference, test matrix and roadmap.
 4. [**System Architecture & Verification Matrix**](docs/system_architecture_and_verification_matrix.md):
    * Data flow, scene graph hierarchy, and render pipeline.
    * Module structure and load order, frame loop, mode switching.

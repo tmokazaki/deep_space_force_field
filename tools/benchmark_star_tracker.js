@@ -13,7 +13,7 @@ const T = require('../js/startracker.js');
 const DATA = require('../js/star_catalog.js');
 
 const N = parseInt(process.argv[2] || '100', 10);
-const ONLY = process.argv[4]; // optional: 'static' | 'rate'
+const ONLY = process.argv[4]; // optional: 'static' | 'rate' | 'cov' (run one section only)
 const SEED = parseInt(process.argv[3] || '12345', 10);
 const FALSE_LIMIT = 60 * T.ARCSEC; // a solution worse than 60" counts as false/degraded
 
@@ -82,7 +82,7 @@ const sweeps = [
   ['Hot pixels 300', { ...base, hotPixels: 300 }, 5.5]
 ];
 
-if (ONLY !== 'rate') {
+if (!ONLY || ONLY === 'static') {
 console.log(`## Accuracy (${N} random attitudes per case, seed ${SEED})\n`);
 console.log(header);
 const timing = [];
@@ -134,7 +134,7 @@ for (const key of [...bins.keys()].sort((a, b) => a - b)) {
 // Tracking prediction = attitude 0.5 s earlier propagated with a gyro rate
 // that has a uniform +-0.01 deg/s error per axis.
 // ---------------------------------------------------------------------------
-if (ONLY !== 'static') {
+if (!ONLY || ONLY === 'rate') {
   const camR = T.makeCamera(base);
   const idCat = T.buildCatalog(DATA, 5.5);
   const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(camR));
@@ -172,5 +172,41 @@ if (ONLY !== 'static') {
   console.log('| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
   for (const [name, st, L, K] of rows) {
     console.log(`| ${name} | ${f(st, 1)} | ${L.ok} | ${L.gross} | ${f(mean(L.xb))} / ${f(mean(L.roll))} | ${K.ok} | ${K.gross} | ${f(mean(K.xb))} / ${f(mean(K.roll))} | ${f(pct(L.z, 0.5))} / ${f(pct(K.z, 0.5))} |`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Covariance consistency: actual error divided by the reported 1-sigma.
+// Calibrated Gaussian: |roll|/sigma is half-normal (median 0.67, p95 1.96);
+// cross-boresight/sigma (2-D) has median 0.83, p95 1.73.
+// ---------------------------------------------------------------------------
+if (!ONLY || ONLY === 'cov') {
+  const camC = T.makeCamera(base);
+  const idCat = T.buildCatalog(DATA, 5.5);
+  const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(camC));
+  console.log(`\n## Covariance consistency (${N} attitudes per case; error / reported 1σ)\n`);
+  console.log('| Solver | Rate | Solved | Cross-bs/σ median / p95 / >3σ | Roll/σ median / p95 / >3σ |');
+  console.log('| :--- | :--- | ---: | ---: | ---: |');
+  const frac = (a) => `${f(100 * a.filter((z) => z > 3).length / Math.max(1, a.length), 0)} %`;
+  for (const [solver, rate] of [['Lost-in-space', 0], ['Lost-in-space', 3], ['Tracking', 0], ['Tracking', 3], ['Tracking', 8]]) {
+    const rng = T.makeRng(SEED + 900 + rate);
+    const zx = [], zr = [];
+    const omega = [0, rate * T.DEG, 0];
+    for (let n = 0; n < N; n++) {
+      const A = T.attitudeFromPointing(rng() * 360, Math.asin(2 * rng() - 1) / T.DEG, rng() * 360);
+      const { image } = T.renderImage(imageCatalog, camC, A, rng, { omega });
+      let r;
+      if (solver === 'Tracking') {
+        const gyro = omega.map((w) => w + 0.01 * T.DEG * (2 * rng() - 1));
+        r = T.track(image, camC, idCat, T.propagateAttitude(T.propagateAttitude(A, omega, -0.5), gyro, 0.5), { omega: gyro });
+      } else {
+        r = T.identify(T.detectStars(image, camC.width, camC.height).stars, camC, idCat, db);
+      }
+      if (!r.ok) continue;
+      const e = T.attitudeErrorComponents(r.A, A);
+      zx.push(e.crossBoresight / r.covariance.sigmaCrossBoresight);
+      zr.push(e.roll / r.covariance.sigmaRoll);
+    }
+    console.log(`| ${solver} | ${rate}°/s | ${zx.length} | ${f(pct(zx, 0.5))} / ${f(pct(zx, 0.95))} / ${frac(zx)} | ${f(pct(zr, 0.5))} / ${f(pct(zr, 0.95))} / ${frac(zr)} |`);
   }
 }
