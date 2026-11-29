@@ -44,14 +44,14 @@ test('VER-07: |grad Omega| vanishes at all Lagrange points (exact field)', () =>
   }
 });
 
-test('collinear points are ordered L3 < M1 < L1 < M2 < L2', () => {
+test('CRT-01: collinear points are ordered L3 < M1 < L1 < M2 < L2', () => {
   for (const mu of [0.0001, MU_EM, 0.1, 0.3, 0.49]) {
     const c = C.collinearPoints(mu);
     assert.ok(c.L3 < -mu && -mu < c.L1 && c.L1 < 1 - mu && 1 - mu < c.L2, `mu=${mu}: ${JSON.stringify(c)}`);
   }
 });
 
-test('gradient matches a central finite difference of the potential', () => {
+test('CRT-02: gradient matches a central finite difference of the potential', () => {
   const h = 1e-6;
   for (const eps of [0, C.VISUAL_SOFTENING]) {
     for (const [x, y, z] of [[0.3, 0.4, 0.1], [-0.7, -0.2, 0.05], [1.3, 0.6, -0.2]]) {
@@ -64,14 +64,14 @@ test('gradient matches a central finite difference of the potential', () => {
   }
 });
 
-test('integrator: particle placed at L4 stays at rest', () => {
+test('INT-01: integrator: particle placed at L4 stays at rest', () => {
   const p = C.lagrangePoints(MU_EM).L4;
   const s = { x: p.x, y: p.y, vx: 0, vy: 0 };
   for (let i = 0; i < 10000; i++) C.stepPlanar(s, 0.005, MU_EM);
   assert.ok(Math.hypot(s.x - p.x, s.y - p.y) < 1e-9, `drifted to (${s.x}, ${s.y})`);
 });
 
-test('integrator: Jacobi constant conserved on a Trojan libration orbit', () => {
+test('INT-02: integrator: Jacobi constant conserved on a Trojan libration orbit', () => {
   const p = C.lagrangePoints(MU_EM).L4;
   const s = { x: p.x + 0.005, y: p.y, vx: 0, vy: 0 };
   const c0 = C.jacobi(s.x, s.y, 0, s.vx, s.vy, 0, MU_EM);
@@ -83,7 +83,7 @@ test('integrator: Jacobi constant conserved on a Trojan libration orbit', () => 
   assert.ok(maxErr < 1e-6, `max |dC| = ${maxErr}`);
 });
 
-test('integrator: second-order convergence', () => {
+test('INT-03: integrator: second-order convergence', () => {
   // Smooth Trojan orbit well away from both primaries (no close encounters).
   const p = C.lagrangePoints(MU_EM).L4;
   const run = (dt) => {

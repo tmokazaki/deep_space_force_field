@@ -362,6 +362,7 @@
     const minPixels = opts.minPixels ?? 3;
     const maxStars = opts.maxStars ?? 30;
     const win = opts.window ?? 3;
+    const edgeMargin = opts.edgeMargin ?? win + 1;
 
     const sample = [];
     const stepS = Math.max(1, Math.floor(img.length / 20000));
@@ -432,6 +433,10 @@
     const out = [];
     for (const b of blobs.slice(0, maxStars)) {
       const px = b.peak % W, py = (b.peak - px) / W;
+      // Spots whose centroid window is cut by the detector edge have a
+      // truncated PSF and a biased centroid (pulled inward by up to ~0.5 px),
+      // so they are not used, as on real trackers.
+      if (px < edgeMargin || py < edgeMargin || px >= W - edgeMargin || py >= H - edgeMargin) continue;
       let sw = 0, su = 0, sv = 0;
       for (let y = Math.max(0, py - win); y <= Math.min(H - 1, py + win); y++) {
         for (let x = Math.max(0, px - win); x <= Math.min(W - 1, px + win); x++) {
@@ -595,8 +600,9 @@
    *    handedness (sign of the triple product) agrees (rejects mirrors).
    * 3. For each hypothesis solve attitude from the 3 stars, project every
    *    catalog star and match remaining detections by nearest neighbour.
-   * 4. Accept the hypothesis with the most verified stars if it explains at
-   *    least minMatches detections; refine attitude with all matches.
+   * 4. Accept the first hypothesis that verifies acceptMatches (5) stars, or
+   *    otherwise the best one if it reaches minMatches; then refine the
+   *    attitude with outlier rejection (see finalize).
    */
   function identify(detections, cam, cat, db, opts = {}) {
     const scale = Math.atan(1 / cam.focalPx);
@@ -702,11 +708,27 @@
   }
 
   /**
-   * Refines the best hypothesis with all verified stars, iteratively
-   * rejecting outliers (blends, mismatched close pairs) and checks that the
+   * Refines the best hypothesis with all verified stars and checks that the
    * final fit is consistent with centroiding noise.
+   *
+   * Outliers are typically detections blended with a nearby star that is not
+   * in the ID catalog, whose centroid is pulled by ~0.5-1.5 px. With only ~5
+   * matched stars a least-squares fit drags itself toward such a star, so
+   * neither plain nor leave-one-out residuals reliably single it out (every
+   * other LOO fit still contains it), and with 3 attitude degrees of
+   * freedom the full fit can even absorb the outlier so that no residual
+   * looks large. Instead, each star is removed in turn and the star whose
+   * removal leaves the most self-consistent subset (lowest RMS of the
+   * remaining stars' residuals) is the outlier candidate; it is rejected if
+   * the attitude fitted to that subset predicts it more than rejectFloorPx
+   * (0.4 px) away. Repeated while more than minInliers stars remain.
+   * Genuine centroid errors are ~0.02 px (median) and rarely exceed 0.2 px,
+   * so a clean subset stands out clearly.
+   *
+   * Identification needs minMatches (5) verified stars; once identity is
+   * established the attitude may be computed from >= minInliers (4) of them.
    */
-  function finalize(best, result, body, cat, cam, minMatches, maxResidualPx) {
+  function finalize(best, result, body, cat, cam, minMatches, maxResidualPx, opts = {}) {
     const fail = (reason, matches) => {
       result.reason = reason;
       result.matches = matches || [];
@@ -715,30 +737,44 @@
     if (!best) return fail('no catalog triangle matched');
     if (best.matches.length < minMatches) return fail(`only ${best.matches.length} stars verified`, best.matches);
 
+    const minInliers = opts.minInliers ?? 4;
+    const rejectFloorPx = opts.rejectFloorPx ?? 0.4;
     const pxScale = Math.atan(1 / cam.focalPx);
     let matches = best.matches.slice();
-    let sol, residuals;
-    for (let iter = 0; iter < 4; iter++) {
-      const bv = matches.map((m) => body[m.det]);
-      const rv = matches.map((m) => catVec(cat, m.cat));
-      sol = solveWahba(bv, rv);
-      residuals = rv.map((r, n) => angleBetween(matVec(sol.A, r), bv[n]));
-      const sorted = residuals.slice().sort((a, b) => a - b);
-      const med = sorted[sorted.length >> 1];
-      const cut = Math.max(0.5 * pxScale, 4 * 1.4826 * med);
-      const keep = matches.filter((_, n) => residuals[n] <= cut);
-      if (keep.length === matches.length || keep.length < minMatches) break;
-      matches = keep;
+    const rejected = [];
+
+    const fitResiduals = (ms) => {
+      const bv = ms.map((m) => body[m.det]);
+      const rv = ms.map((m) => catVec(cat, m.cat));
+      const sol = solveWahba(bv, rv);
+      return { sol, res: rv.map((r, n) => angleBetween(matVec(sol.A, r), bv[n])) };
+    };
+    const rmsOf = (arr) => Math.sqrt(arr.reduce((acc, e) => acc + e * e, 0) / arr.length);
+
+    while (matches.length > minInliers) {
+      let bestIdx = -1, bestRms = Infinity, bestSol = null;
+      for (let n = 0; n < matches.length; n++) {
+        const sub = fitResiduals(matches.filter((_, k) => k !== n));
+        const r = rmsOf(sub.res);
+        if (r < bestRms) { bestRms = r; bestIdx = n; bestSol = sub.sol; }
+      }
+      const m = matches[bestIdx];
+      const predictedOffset = angleBetween(matVec(bestSol.A, catVec(cat, m.cat)), body[m.det]);
+      if (predictedOffset <= rejectFloorPx * pxScale) break;
+      rejected.push({ ...m, predictedOffset });
+      matches = matches.filter((_, n) => n !== bestIdx);
     }
-    const rms = Math.sqrt(residuals.reduce((s, e) => s + e * e, 0) / residuals.length);
-    if (matches.length < minMatches) return fail(`only ${matches.length} consistent stars`, matches);
+
+    const { sol, res } = fitResiduals(matches);
+    const rms = rmsOf(res);
     if (rms > maxResidualPx * pxScale) return fail(`fit residual ${(rms / pxScale).toFixed(2)} px too large`, matches);
 
-    matches.forEach((m, n) => { m.residual = residuals[n]; });
+    matches.forEach((m, n) => { m.residual = res[n]; });
     result.ok = true;
     result.A = sol.A;
     result.q = sol.q;
     result.matches = matches;
+    result.rejected = rejected;
     result.residualRms = rms;
     return result;
   }

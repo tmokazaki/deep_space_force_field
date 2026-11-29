@@ -295,7 +295,7 @@
       status.className = 'tracker-status ' + (correct ? 'ok' : 'fail');
       status.textContent = correct
         ? `ATTITUDE SOLVED · ${result.matches.length} STARS`
-        : `FALSE SOLUTION (${(err.total / DEG).toFixed(2)}° off)`;
+        : `DEGRADED / FALSE (${(err.total / ARCSEC).toFixed(0)}″ off)`;
       $('trk-est').textContent = fmtPointing(T.pointingFromAttitude(result.A));
       $('trk-err-xb').textContent = fmtArcsec(err.crossBoresight);
       $('trk-err-roll').textContent = fmtArcsec(err.roll);

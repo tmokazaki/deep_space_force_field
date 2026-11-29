@@ -1,9 +1,15 @@
 # Circular Restricted Three-Body Problem (CRTBP) & Gravitational Field
 ## Mathematical Derivations, Variational Equations, and Accuracy Specification
 
-**Document Version:** 1.0  
+**Document Version:** 1.1  
 **Target System:** High-Precision Browser-Based Astrodynamics & Potential Field Engine  
-**Core Implementation:** [`deep_space_force_field/index.html`](file:///Users/tomohiko/work/deep_space_force_field/index.html)
+**Core Implementation:** [`js/crtbp.js`](../js/crtbp.js) (physics, pure functions) · [`index.html`](../index.html) (rendering, UI)
+**Verification:** [`tests/crtbp.test.js`](../tests/crtbp.test.js) (VER-01 … VER-07, CRT-01/02, INT-01 … INT-03)
+
+| Version | Changes |
+| :---: | :--- |
+| 1.0 | Initial formulation |
+| 1.1 | Physics moved to `js/crtbp.js`; dynamics now use the exact field (softening for the visual mesh only); Euler integrator replaced by second-order symmetric splitting; corrected benchmark table (§5.1); presets documented (§5.4); automated tests |
 
 ---
 
@@ -192,56 +198,150 @@ $$x_0^{(L1)} = 1 - \mu - \gamma$$
 $$x_0^{(L2)} = 1 - \mu + \gamma$$
 $$x_0^{(L3)} = -1 - \frac{5}{12}\mu$$
 
-The embedded engine achieves residual error $|f(x)| < 10^{-12}$ within 4 to 6 iterations.
+The engine iterates until the Newton step is below $10^{-14}$ (at most 50 iterations).
+For Earth–Moon, $|f(x)| < 10^{-12}$ is reached after **4** iterations for $L_1$ and $L_2$
+and **1** iteration for $L_3$, whose asymptotic guess is already very close. The final
+residuals are $|\nabla\Omega| \approx 2$–$6\times10^{-16}$ (machine precision, VER-07).
+
+Implementation: `CRTBP.collinearPoints(mu)` returns `{L1, L2, L3}`, and
+`CRTBP.lagrangePoints(mu)` returns all five points as `{x, y}`.
 
 ---
 
 ## 5. Numerical Accuracy & Verification Benchmark
 
-### 5.1 Canonical Benchmark Validation against NASA / JPL Data
-Comparison of the values calculated by the engine's Newton-Raphson routine against NASA Jet Propulsion Laboratory (JPL) astrodynamics standards:
+### 5.1 Canonical Benchmark Validation
 
-| Preset System | Parameter $\mu$ | Lagrange Point | Engine Output ($x$) | JPL Reference Value | Absolute Residual ($|x - x_{\text{ref}}|$) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Earth–Moon** | $0.0121505856$ | $L_1$ | `0.83691801` | `0.83691801` | $< 1.0 \times 10^{-10}$ |
-| | | $L_2$ | `1.15567991` | `1.15567991` | $< 1.0 \times 10^{-10}$ |
-| | | $L_3$ | `-1.00506240` | `-1.00506240` | $< 1.0 \times 10^{-10}$ |
-| | | $L_4$ | `(0.48785, 0.86603)` | `(0.48785, 0.86603)` | **Exact** ($0.0$) |
-| **Sun–Earth** | $3.00348 \times 10^{-6}$ | $L_1$ | `0.99002685` | `0.99002685` | $< 1.0 \times 10^{-10}$ |
-| | | $L_2$ | `1.00997115` | `1.00997115` | $< 1.0 \times 10^{-10}$ |
-| | | $L_3$ | `-1.00000125` | `-1.00000125` | $< 1.0 \times 10^{-10}$ |
-| **Equal Binary** | $0.5000000000$ | $L_1$ | `0.00000000` | `0.00000000` | **Exact** ($0.0$) |
-| | | $L_2$ | `1.19840614` | `1.19840614` | $< 1.0 \times 10^{-10}$ |
-| | | $L_3$ | `-1.19840614` | `-1.19840614` | $< 1.0 \times 10^{-10}$ |
+Engine output of `CRTBP.collinearPoints` (exact field, Newton tolerance $10^{-14}$).
+The Earth–Moon values are checked automatically against Szebehely (1967), which uses
+$\mu = 0.01215$ (VER-01 … VER-03).
 
----
+| System | $\mu$ | $L_1$ | $L_2$ | $L_3$ | Reference check |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Earth–Moon** (Szebehely) | $0.01215$ | `0.83691801` | `1.15567991` | `-1.00506240` | Matches 0.8369180073 / 1.1556799131 / −1.0050624018 to $< 10^{-9}$ (VER-01…03) |
+| Earth–Moon (DE-era $\mu$) | $0.0121505856$ | `0.83691513` | `1.15568217` | `-1.00506265` | Sensitivity: $\Delta\mu = 5.9\times10^{-7}$ moves $L_1$ by $2.9\times10^{-6}$ |
+| **Sun–Earth** | $3.00348\times10^{-6}$ | `0.99002659` | `1.01003412` | `-1.00000125` | $\gamma_1 = 0.0099704$, $\gamma_2 = 0.0100371$ AU, i.e. ≈ 1.49 and 1.50 million km from Earth, consistent with the known Sun–Earth $L_1$/$L_2$ distances |
+| Sun–Jupiter | $9.537\times10^{-4}$ | `0.93236975` | `1.06882633` | `-1.00039737` | Hill-radius estimate $\gamma \approx (\mu/3)^{1/3} = 0.0683$ vs. solved 0.0667 / 0.0698 |
+| **Equal Binary** | $0.5$ | `0.00000000` | `1.19840614` | `-1.19840614` | Exact symmetry $L_1 = 0$, $L_2 = -L_3$ (VER-06) |
+| All | — | $L_4, L_5 = (\tfrac12 - \mu, \pm\tfrac{\sqrt3}{2})$ | | | Unit distance to both primaries, $< 10^{-14}$ (VER-04/05) |
 
-### 5.2 Numerical Propagation: Symplectic vs. Semi-Implicit Euler
-The test particle flow field integrates the state vector $\mathbf{s} = [x, y, z, \dot{x}, \dot{y}, \dot{z}]^T$.
-
-1. **Second-Order Symmetric Splitting with Exact Coriolis Rotation (Implemented, `CRTBP.stepPlanar`)**:
-   The vector field is split into a gradient kick $\dot{\mathbf{v}} = \nabla\Omega(\mathbf{r})$, a Coriolis rotation $\dot{\mathbf{v}} = -2\,\hat{\mathbf{z}} \times \mathbf{v}$ (solved exactly as a rotation of $\mathbf{v}$ by angle $-2\Delta t$) and a drift $\dot{\mathbf{r}} = \mathbf{v}$, composed symmetrically:
-   $$\Phi_{\Delta t} = K_{\Delta t/2} \circ R_{\Delta t/2} \circ D_{\Delta t} \circ R_{\Delta t/2} \circ K_{\Delta t/2}$$
-   * **Global Truncation Error (GTE)**: $\mathcal{O}(\Delta t^2)$ (verified by the convergence test in `tests/crtbp.test.js`).
-   * **Jacobi Integral Conservation**: The Coriolis rotation does no work and preserves $|\mathbf{v}|$ exactly; on a Trojan libration orbit $|\Delta C| < 10^{-6}$ over $t = 200$ with $\Delta t = 0.01$ (about 200x smaller than explicit Euler).
-   * **Frame-rate independence**: Each rendered frame is advanced in fixed sub-steps $\Delta t \le 0.005$; particles that approach a primary closer than the capture radius are re-seeded.
-
-2. **Flight-Grade Alternative (Runge-Kutta 7(8) Dormand-Prince / Symplectic Störmer-Verlet)**:
-   * For mission planning (e.g., Artemis gateway trajectories or JWST halo station-keeping), higher-order symplectic integrators preserve the symplectic 2-form $d\mathbf{p} \wedge d\mathbf{q}$, bounding energy error to:
-     $$\frac{|C(t) - C(0)|}{C(0)} < 10^{-12}$$
+> **Correction (v1.1).** The v1.0 table listed Sun–Earth $L_2 = 1.00997115$, which is
+> the mirror image of $L_1$ about $M_2$, not the root of $f(x)$; the correct value is
+> $1.01003412$. ($L_2$ lies slightly farther from $M_2$ than $L_1$.) It also labelled
+> $\mu = 0.0121505856$ against values that correspond to $\mu = 0.01215$. External
+> "JPL reference value" columns, which could not be traced to a source, were replaced
+> by checks that can be reproduced.
 
 ---
 
-### 5.3 Error Analysis of Gravitational Softening ($\epsilon = 0.035$)
-The softened gravitational acceleration differs from the Newtonian point-mass acceleration by:
-$$\mathbf{g}_{\epsilon}(\mathbf{r}) = -\frac{\mu \mathbf{r}}{(r^2 + \epsilon^2)^{3/2}} = -\frac{\mu \mathbf{r}}{r^3} \left(1 + \frac{\epsilon^2}{r^2}\right)^{-3/2} \approx \mathbf{g}_{\text{true}}(\mathbf{r}) \left(1 - \frac{3}{2}\frac{\epsilon^2}{r^2} + \mathcal{O}\left(\frac{\epsilon^4}{r^4}\right)\right)$$
+### 5.2 Numerical Propagation: Implemented Integrator and Flight-Grade Alternatives
 
-The relative perturbation error is:
-$$\delta_{\text{rel}} = \frac{\|\mathbf{g}_{\epsilon} - \mathbf{g}_{\text{true}}\|}{\|\mathbf{g}_{\text{true}}\|} \approx \frac{3}{2}\left(\frac{\epsilon}{r}\right)^2$$
+The test particles integrate the planar state $\mathbf{s} = [x, y, \dot x, \dot y]^T$
+under
 
-* At Lagrange points ($r \ge 0.15$): $\delta_{\text{rel}} \le \frac{3}{2}\left(\frac{0.035}{0.15}\right)^2 \approx 8.1 \times 10^{-3}$ ($< 0.8\%$).
-* In the deep space transfer domain ($r \approx 0.5$ to $1.0$): $\delta_{\text{rel}} < 0.007\%$ (negligible).
-* At the singularity origin ($r \rightarrow 0$): Prevents numerical division by zero.
+$$\ddot x = \frac{\partial\Omega}{\partial x} + 2\dot y, \qquad \ddot y = \frac{\partial\Omega}{\partial y} - 2\dot x$$
+
+($z = \dot z = 0$; the particles stay on the potential surface for visualisation).
+
+#### 5.2.1 Implemented: Second-Order Symmetric Splitting (`CRTBP.stepPlanar`)
+
+The vector field is split into three exactly solvable parts:
+
+| Operator | Flow | Exact solution over time $h$ |
+| :---: | :--- | :--- |
+| $K_h$ (kick) | $\dot{\mathbf{v}} = \nabla\Omega(\mathbf{r})$ | $\mathbf{v} \leftarrow \mathbf{v} + h\,\nabla\Omega(\mathbf{r})$ |
+| $R_h$ (Coriolis) | $\dot{\mathbf{v}} = 2(\dot y, -\dot x)$ | rotate $\mathbf{v}$ by angle $-2h$: $\begin{bmatrix}\dot x\\ \dot y\end{bmatrix} \leftarrow \begin{bmatrix}\cos 2h & \sin 2h\\ -\sin 2h & \cos 2h\end{bmatrix}\begin{bmatrix}\dot x\\ \dot y\end{bmatrix}$ |
+| $D_h$ (drift) | $\dot{\mathbf{r}} = \mathbf{v}$ | $\mathbf{r} \leftarrow \mathbf{r} + h\,\mathbf{v}$ |
+
+They are composed symmetrically (Strang splitting):
+
+$$\Phi_{\Delta t} = K_{\Delta t/2} \circ R_{\Delta t/2} \circ D_{\Delta t} \circ R_{\Delta t/2} \circ K_{\Delta t/2}$$
+
+Properties:
+
+* **Second order:** global error $\mathcal{O}(\Delta t^2)$. INT-03 measures an error
+  ratio of about 4 when $\Delta t$ is halved.
+* **Coriolis exactness:** the Coriolis force does no work, and $R_h$ preserves
+  $|\mathbf{v}|$ exactly. Explicit Euler instead amplifies $|\mathbf{v}|$ by a factor of
+  $\sqrt{1 + 4h^2}$ per step.
+* **Bounded Jacobi error:** on a regular Trojan libration orbit ($L_4 + 0.005$,
+  $t = 200$, $\Delta t = 0.01$) the maximum $|\Delta C|$ is $6.5\times10^{-8}$, against
+  $1.3\times10^{-5}$ for explicit Euler (about 200× smaller). INT-02 requires
+  $< 10^{-6}$.
+* **Equilibrium preserved:** a particle placed at $L_4$ stays within $10^{-9}$ after
+  10,000 steps (INT-01).
+* **Chaos caveat:** in chaotic trajectories with close approaches ($< 0.02$ to a
+  primary) any fixed-step method loses accuracy. Such particles are re-seeded (below).
+
+#### 5.2.2 Real-Time Stepping in the Renderer
+
+| Quantity | Value |
+| :--- | :--- |
+| Frame time step | $\Delta t_{\text{frame}} = \min(dt_{\text{wall}}, 0.04) \times \text{flow speed} \times 1.5$ (synodic time units) |
+| Sub-steps | $n = \lceil \Delta t_{\text{frame}} / 0.005 \rceil$, each $h = \Delta t_{\text{frame}}/n$: 12 at default speed, 36 at maximum (3×) |
+| Re-seeding (capture) | $r_1 < 0.04$, $r_2 < 0.025$, $\sqrt{x^2 + y^2} > 2.2$, or a non-finite state, checked after every sub-step |
+| Initial conditions | 35 % near $L_4$/$L_5$ (radius 0.05–0.23), 35 % around the primaries (radius 0.12–0.47), 30 % uniform in $[-1.4, 1.4]^2$; velocity $\mathcal{U}(-0.05, 0.05)$ per component |
+
+The frame-time clamp (0.04 s) prevents a huge step after a tab regains focus, and
+fixed sub-steps make the trajectories independent of the display frame rate.
+
+#### 5.2.3 Flight-Grade Alternatives
+
+For mission design (e.g. Gateway near-rectilinear halo orbits, JWST/SOHO halo
+station-keeping), high-order adaptive integrators (Runge–Kutta–Fehlberg 7(8),
+Dormand–Prince 8(7)) or high-order symplectic schemes are used. They keep the relative
+Jacobi error at $|C(t) - C(0)|/|C(0)| \lesssim 10^{-12}$ and handle close approaches
+with step-size control or regularisation (Levi-Civita, Kustaanheimo–Stiefel). These
+are not needed for the qualitative flow visualisation here.
+
+---
+
+### 5.3 Gravitational Softening ($\epsilon = 0.035$): Visual Mesh Only
+
+The potential **surface mesh** uses a Plummer-softened potential, so that its height
+does not diverge at the primaries:
+
+$$\Omega_\epsilon = \tfrac12(x^2 + y^2) + \frac{1-\mu}{\sqrt{r_1^2 + \epsilon^2}} + \frac{\mu}{\sqrt{r_2^2 + \epsilon^2}}$$
+
+The softened gravitational acceleration differs from the point-mass value by
+
+$$\mathbf{g}_{\epsilon}(\mathbf{r}) = -\frac{\mu \mathbf{r}}{(r^2 + \epsilon^2)^{3/2}} \approx \mathbf{g}_{\text{true}}(\mathbf{r}) \left(1 - \frac{3}{2}\frac{\epsilon^2}{r^2} + \mathcal{O}\left(\frac{\epsilon^4}{r^4}\right)\right), \qquad
+\delta_{\text{rel}} \approx \frac{3}{2}\left(\frac{\epsilon}{r}\right)^2$$
+
+This is under 1 % for $r \ge 0.15$. However, **a small relative error in each gravity
+term is not a small error in the net force near an equilibrium.** At a Lagrange point
+the gravity and centrifugal terms cancel exactly, so any perturbation remains as a
+non-zero net acceleration. With softening in the dynamics (v1.0),
+$|\nabla\Omega_\epsilon|$ at the true Earth–Moon Lagrange points was:
+
+| Point | $\lvert\nabla\Omega_\epsilon\rvert$ (v1.0 dynamics) | $\lvert\nabla\Omega\rvert$ (v1.1, exact) |
+| :---: | :---: | :---: |
+| $L_1$ | $3.7\times10^{-2}$ | $6\times10^{-16}$ |
+| $L_2$ | $2.8\times10^{-2}$ | $6\times10^{-16}$ |
+| $L_3$ | $1.9\times10^{-3}$ | $2\times10^{-16}$ |
+| $L_4$, $L_5$ | $1.8\times10^{-3}$ | $2\times10^{-16}$ |
+
+So the markers were not equilibria of the simulated flow. Since v1.1:
+
+* **dynamics, force vectors and the Lagrange solver** use the exact field
+  (`CRTBP.gradient(x, y, z, mu)` with `eps = 0`);
+* **the mesh height** uses `CRTBP.potential(..., CRTBP.VISUAL_SOFTENING)`. Its depth is
+  additionally clamped (`computeZElevation`: depth $= \min(1.1,\ 0.16\,s\,(\Omega_\epsilon - 1.5))$,
+  where $s$ is the well-depth slider), so the singularities never reach the rendering.
+
+---
+
+### 5.4 System Presets
+
+| Preset | Physical $\mu$ | $\mu$ used | Note |
+| :--- | :---: | :---: | :--- |
+| Earth–Moon | 0.01215 | 0.01215 | True value |
+| Sun–Earth | $3.003\times10^{-6}$ | $1.2012\times10^{-3}$ (×400) | Scaled for visual contrast; at the true $\mu$ the $L_1$/$L_2$ structure (±0.01) would be smaller than a mesh cell |
+| Sun–Jupiter | $9.537\times10^{-4}$ | $1.4306\times10^{-2}$ (×15) | Scaled for visual contrast |
+| Binary | 0.5 | 0.5 | Equal masses |
+
+The UI shows the scaled value in the μ readout. The $L_4$/$L_5$ stability limit
+(Routh, $\mu < 0.03852$) is satisfied by every preset except the equal binary.
 
 ---
 

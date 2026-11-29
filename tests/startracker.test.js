@@ -16,7 +16,7 @@ const isOrthonormal = (A) => {
   return true;
 };
 
-test('catalog: known bright stars are at their ICRS positions', () => {
+test('ST-01: catalog: known bright stars are at their ICRS positions', () => {
   const cat = T.buildCatalog(DATA);
   const find = (hip) => cat.hip.indexOf(hip);
   const sirius = find(32349);
@@ -27,7 +27,7 @@ test('catalog: known bright stars are at their ICRS positions', () => {
   assert.ok(cat.count > 5000);
 });
 
-test('pointing <-> attitude round trip and orthonormality', () => {
+test('ST-02: pointing <-> attitude round trip and orthonormality', () => {
   const rng = T.makeRng(3);
   for (let n = 0; n < 200; n++) {
     const ra = rng() * 360, dec = -89 + rng() * 178, roll = rng() * 360;
@@ -41,7 +41,7 @@ test('pointing <-> attitude round trip and orthonormality', () => {
   }
 });
 
-test('roll = 0 puts celestial north up and east to the LEFT (real sky orientation)', () => {
+test('ST-03: roll = 0 puts celestial north up and east to the LEFT (real sky orientation)', () => {
   const cam = T.makeCamera({ fovDeg: 15 });
   const A = T.attitudeFromPointing(80, 10, 0);
   const north = T.project(cam, T.matVec(A, T.radecToVec(80, 12)));
@@ -50,7 +50,7 @@ test('roll = 0 puts celestial north up and east to the LEFT (real sky orientatio
   assert.ok(east.u < cam.cx, 'east is left');
 });
 
-test('project / unproject are inverse', () => {
+test('ST-04: project / unproject are inverse', () => {
   const cam = T.makeCamera({ fovDeg: 20, width: 800 });
   const rng = T.makeRng(5);
   for (let n = 0; n < 100; n++) {
@@ -60,7 +60,7 @@ test('project / unproject are inverse', () => {
   }
 });
 
-test('Davenport q-method recovers attitude exactly from noiseless vectors', () => {
+test('ST-05: Davenport q-method recovers attitude exactly from noiseless vectors', () => {
   const rng = T.makeRng(11);
   for (let n = 0; n < 50; n++) {
     const A = randomAttitude(rng);
@@ -75,7 +75,7 @@ test('Davenport q-method recovers attitude exactly from noiseless vectors', () =
   }
 });
 
-test('centroiding reaches sub-pixel accuracy on rendered stars', () => {
+test('ST-06: centroiding reaches sub-pixel accuracy on rendered stars', () => {
   const cat = T.buildCatalog(DATA);
   const cam = T.makeCamera({ fovDeg: 15 });
   const rng = T.makeRng(21);
@@ -95,7 +95,7 @@ test('centroiding reaches sub-pixel accuracy on rendered stars', () => {
   assert.ok(median < 0.1, `median centroid error ${median} px`);
 });
 
-test('hot pixels are rejected by the blob size filter', () => {
+test('ST-07: hot pixels produce no spurious detections', () => {
   const cat = T.buildCatalog(DATA);
   const cam = T.makeCamera({ fovDeg: 15, hotPixels: 200 });
   const rng = T.makeRng(8);
@@ -108,7 +108,7 @@ test('hot pixels are rejected by the blob size filter', () => {
   }
 });
 
-test('lost-in-space: identifies and solves random attitudes with arcsecond accuracy', () => {
+test('ST-08: lost-in-space: identifies and solves random attitudes with arcsecond accuracy', () => {
   const full = T.buildCatalog(DATA, 6.0);
   const idCat = T.buildCatalog(DATA, 5.5);
   const cam = T.makeCamera({ fovDeg: 15, hotPixels: 30 });
@@ -138,7 +138,7 @@ test('lost-in-space: identifies and solves random attitudes with arcsecond accur
   assert.ok(worst < 10 * ARCSEC, `worst cross-boresight error ${worst / ARCSEC}"`);
 });
 
-test('mirror-image star field is not falsely identified', () => {
+test('ST-09: mirror-image star field is not falsely identified', () => {
   const idCat = T.buildCatalog(DATA, 5.5);
   const cam = T.makeCamera({ fovDeg: 15 });
   const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(cam));
@@ -153,4 +153,69 @@ test('mirror-image star field is not falsely identified', () => {
     if (r.ok) falseSolutions++;
   }
   assert.equal(falseSolutions, 0);
+});
+
+test('ST-10: outlier rejection removes a blended star even when only 5 are matched', () => {
+  const idCat = T.buildCatalog(DATA, 5.5);
+  const cam = T.makeCamera({ fovDeg: 15 });
+  const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(cam));
+  const rng = T.makeRng(31);
+  let tested = 0;
+  for (let n = 0; n < 200 && tested < 10; n++) {
+    const A = randomAttitude(rng);
+    const stars = T.starsInView(idCat, cam, A)
+      .filter((s) => s.u > 20 && s.v > 20 && s.u < cam.width - 20 && s.v < cam.height - 20)
+      .sort((a, b) => a.mag - b.mag).slice(0, 5);
+    if (stars.length < 5) continue;
+    tested++;
+    // Exact centroids, except the faintest one pulled 1.0 px (a blend).
+    const dets = stars.map((s) => ({ u: s.u, v: s.v }));
+    const ang = rng() * 2 * Math.PI;
+    dets[4].u += Math.cos(ang); dets[4].v += Math.sin(ang);
+    const r = T.identify(dets, cam, idCat, db);
+    assert.ok(r.ok, `n=${n}: ${r.reason}`);
+    assert.equal(r.matches.length, 4);
+    assert.ok(!r.matches.some((m) => m.det === 4), 'blended star must be rejected');
+    assert.ok(T.attitudeErrorAngle(r.A, A) < 1 * ARCSEC, `error ${T.attitudeErrorAngle(r.A, A) / ARCSEC}"`);
+  }
+  assert.equal(tested, 10);
+});
+
+test('ST-11: spots touching the detector edge are not used (truncated PSF)', () => {
+  const W = 64;
+  const img = new Float32Array(W * W).fill(50);
+  const put = (cx, cy) => {
+    for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+      img[y * W + x] += 5000 * Math.exp(-((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2) / 2);
+    }
+  };
+  put(1.2, 30.5);   // at the left edge
+  put(32.3, 31.7);  // well inside
+  const det = T.detectStars(img, W, W);
+  assert.equal(det.stars.length, 1);
+  assert.ok(Math.abs(det.stars[0].u - 32.3) < 0.05 && Math.abs(det.stars[0].v - 31.7) < 0.05);
+});
+
+test('ST-12: sparse configurations never return a degraded/false attitude (> 60")', () => {
+  const full = T.buildCatalog(DATA, 6.0);
+  const configs = [
+    { fovDeg: 8, idMag: 5.5 },
+    { fovDeg: 15, idMag: 4.5 },
+    { fovDeg: 15, idMag: 5.0 }
+  ];
+  for (const c of configs) {
+    const idCat = T.buildCatalog(DATA, c.idMag);
+    const cam = T.makeCamera({ fovDeg: c.fovDeg, hotPixels: 30 });
+    const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(cam));
+    const rng = T.makeRng(12345);
+    for (let n = 0; n < 100; n++) {
+      const A = randomAttitude(rng);
+      const { image } = T.renderImage(full, cam, A, rng);
+      const det = T.detectStars(image, cam.width, cam.height);
+      const r = T.identify(det.stars, cam, idCat, db);
+      if (!r.ok) continue; // "lost" is acceptable in sparse fields; a wrong answer is not
+      const e = T.attitudeErrorAngle(r.A, A);
+      assert.ok(e < 60 * ARCSEC, `FOV ${c.fovDeg}, V<=${c.idMag}, attempt ${n}: ${(e / ARCSEC).toFixed(1)}"`);
+    }
+  }
 });

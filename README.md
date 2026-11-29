@@ -27,8 +27,8 @@ Governed strictly by analytical celestial mechanics in the **synodic (rotating) 
   * Captures Coriolis drift, chaotic Lyapunov transfers, horseshoe orbits, and Trojan entrapment around $L_4/L_5$.
 * **System Presets**:
   * Earth–Moon ($\mu = 0.01215$)
-  * Sun–Earth ($\mu = 3.003 \times 10^{-6}$, scaled for visual contrast)
-  * Sun–Jupiter ($\mu = 0.0009537$)
+  * Sun–Earth ($\mu = 3.003 \times 10^{-6}$, scaled ×400 in the app for visual contrast)
+  * Sun–Jupiter ($\mu = 0.0009537$, scaled ×15 in the app)
   * Equal Binary ($\mu = 0.5$)
 
 ---
@@ -98,10 +98,16 @@ Then visit `http://localhost:8000` in your web browser.
 
 ## 🧪 Tests
 
-The CRTBP physics core (`js/crtbp.js`) and the star tracker core (`js/startracker.js`) are dependency-free modules shared by the browser app and the Node test suite. The suite automates verification items `VER-01` .. `VER-07` (Lagrange points, gradient residuals, Jacobi-constant conservation, integrator convergence order) and the star tracker checks (centroiding, hot-pixel rejection, q-method, lost-in-space identification accuracy, mirror rejection):
+The CRTBP physics core (`js/crtbp.js`) and the star tracker core (`js/startracker.js`) are dependency-free modules shared by the browser app and the Node test suite. The suite runs 21 automated tests (about 20 s): `VER-01` .. `VER-07`, `CRT-01/02` and `INT-01` .. `INT-03` for the CRTBP (Lagrange points, gradient residuals, Jacobi-constant conservation, integrator convergence order), and `ST-01` .. `ST-12` for the star tracker (frames, camera model, centroiding, hot pixels, q-method, lost-in-space accuracy, mirror/blend/edge rejection, sparse-sky safety). Test IDs match the verification matrices in `docs/`:
 
 ```bash
 npm test   # requires Node.js 18+
+```
+
+The star tracker accuracy tables in the documentation can be reproduced with:
+
+```bash
+node tools/benchmark_star_tracker.js 100 12345   # trials, seed
 ```
 
 ---
@@ -115,16 +121,23 @@ Comprehensive theoretical formulations, derivations, accuracy specifications, an
    * Analytical Lagrangian and Hamiltonian formulations, Transport Theorem, and Jacobi Integral invariance proof ($\frac{dC}{dt} = 0$).
    * High-precision Newton-Raphson polynomial solver for collinear points $L_1, L_2, L_3$.
    * Analytical equilateral solutions and Routh stability limits ($\mu < 0.03852$) for $L_4, L_5$.
-   * Numerical accuracy benchmarks against NASA JPL Horizons ephemerides and literature standards (Szebehely 1967).
+   * Reproducible benchmark checks (Szebehely 1967 Earth–Moon values, Sun–Earth $L_1$/$L_2$ distances), softening analysis, integrator design and real-time stepping, system presets.
 2. [**Tactical Force Field Shader & VFX Specification**](docs/tactical_force_field_shader_and_vfx_specification.md):
    * Physical inspiration: Plasma sheath frequencies, Lorentz deflection, and magnetospheres.
    * Mathematical GLSL formulations: Schlick's Fresnel approximation, procedural modular Voronoi hex tiling, and multi-point spherical damped wave propagation.
    * Real-time procedural Web Audio synthesis algorithms.
 3. [**Star Tracker Simulation Specification**](docs/star_tracker_simulation_specification.md):
-   * Frames, sensor model, detection/centroiding, pair database, triangle identification, q-method attitude solution and measured accuracy.
+   * Reference frames and real-sky image orientation, Hipparcos catalog provenance and format.
+   * Sensor model (pinhole geometry, photometry, pixel-integrated PSF, noise, saturation, hot pixels).
+   * Detection and centroiding (robust background, hot-pixel suppression, edge exclusion) with measured accuracy vs magnitude.
+   * k-vector pair database, triangle identification with handedness check, chance-coincidence analysis.
+   * Davenport q-method, subset-consistency outlier rejection, accuracy theory (pointing vs roll) checked against measurement.
+   * Parameter sweeps (FOV, catalog limit, exposure, read noise, hot pixels), failure modes, UI guide, API reference, test matrix and roadmap.
 4. [**System Architecture & Verification Matrix**](docs/system_architecture_and_verification_matrix.md):
    * Data flow, scene graph hierarchy, and render pipeline.
-   * Numerical verification test suite (`VER-01` through `VER-09`) with error residual bounds.
+   * Module structure and load order, frame loop, mode switching.
+   * Verification matrix mapping every automated test ID (`VER`, `CRT`, `INT`, `ST`) and the manual checks.
+   * Measured star tracker performance.
    * Performance benchmarks and limits of applicability.
 
 ---
@@ -145,10 +158,11 @@ deep_space_force_field/
 │   ├── star_catalog.js         # 5,044 Hipparcos stars V <= 6 (generated, BSD-3 source data)
 │   └── mode_tracker.js         # Mode 3 scene, sensor display and controls
 ├── tools/
-│   └── build_star_catalog.js   # Regenerates js/star_catalog.js from d3-celestial data
+│   ├── build_star_catalog.js   # Regenerates js/star_catalog.js from d3-celestial data
+│   └── benchmark_star_tracker.js # Seeded Monte Carlo benchmark (numbers quoted in docs)
 ├── tests/
-│   ├── crtbp.test.js           # Node test suite (VER-01 .. VER-07)
-│   └── startracker.test.js     # Star tracker pipeline verification
+│   ├── crtbp.test.js           # CRTBP tests (VER-01 .. VER-07, CRT, INT)
+│   └── startracker.test.js     # Star tracker tests (ST-01 .. ST-12)
 ├── package.json                # `npm test` script
 ├── libs/
 │   ├── LICENSE-d3-celestial.txt # License of the star catalog source data
