@@ -13,6 +13,7 @@ const T = require('../js/startracker.js');
 const DATA = require('../js/star_catalog.js');
 
 const N = parseInt(process.argv[2] || '100', 10);
+const ONLY = process.argv[4]; // optional: 'static' | 'rate'
 const SEED = parseInt(process.argv[3] || '12345', 10);
 const FALSE_LIMIT = 60 * T.ARCSEC; // a solution worse than 60" counts as false/degraded
 
@@ -81,6 +82,7 @@ const sweeps = [
   ['Hot pixels 300', { ...base, hotPixels: 300 }, 5.5]
 ];
 
+if (ONLY !== 'rate') {
 console.log(`## Accuracy (${N} random attitudes per case, seed ${SEED})\n`);
 console.log(header);
 const timing = [];
@@ -124,4 +126,51 @@ for (const key of [...bins.keys()].sort((a, b) => a - b)) {
   const peak = Math.min(cam.fullWell, flux / (2 * Math.PI * cam.psfSigma ** 2));
   const label = key >= 5.5 ? '5.5–6.0' : `${key.toFixed(1)}–${(key + 0.5).toFixed(1)}`;
   console.log(`| ${label} | ${b.n} | ${f(100 * b.found / b.n, 1)} % | ${f(pct(b.err, 0.5), 3)} | ${f(pct(b.err, 0.95), 3)} | ${f(flux, 0)} | ${f(peak, 0)}${peak >= cam.fullWell ? ' (sat.)' : ''} |`);
+}
+}
+
+// ---------------------------------------------------------------------------
+// Angular-rate sweep: lost-in-space vs tracking (ROI) under motion blur.
+// Tracking prediction = attitude 0.5 s earlier propagated with a gyro rate
+// that has a uniform +-0.01 deg/s error per axis.
+// ---------------------------------------------------------------------------
+if (ONLY !== 'static') {
+  const camR = T.makeCamera(base);
+  const idCat = T.buildCatalog(DATA, 5.5);
+  const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(camR));
+  const GROSS = 0.1 * T.DEG;
+  const rows = [];
+  const cases = [0, 1, 2, 3, 4, 6, 8, 10].map((r) => [`${r}°/s cross-boresight`, [0, r, 0]])
+    .concat([['20°/s roll', [0, 0, 20]]]);
+  for (const [name, axisDeg] of cases) {
+    const omega = axisDeg.map((x) => x * T.DEG);
+    const rng = T.makeRng(SEED + 7);
+    const L = { ok: 0, gross: 0, xb: [], roll: [], z: [] };
+    const K = { ok: 0, gross: 0, xb: [], roll: [], z: [] };
+    let streak = 0;
+    for (let n = 0; n < N; n++) {
+      const A = T.attitudeFromPointing(rng() * 360, Math.asin(2 * rng() - 1) / T.DEG, rng() * 360);
+      const { image, truthStars } = T.renderImage(imageCatalog, camR, A, rng, { omega });
+      streak += truthStars.length ? truthStars.reduce((a, s) => a + s.streakPx, 0) / truthStars.length : 0;
+      const gyro = omega.map((w) => w + 0.01 * T.DEG * (2 * rng() - 1));
+      const pred = T.propagateAttitude(T.propagateAttitude(A, omega, -0.5), gyro, 0.5);
+      const det = T.detectStars(image, camR.width, camR.height);
+      for (const [acc, r] of [[L, T.identify(det.stars, camR, idCat, db)], [K, T.track(image, camR, idCat, pred, { omega: gyro })]]) {
+        if (!r.ok) continue;
+        const e = T.attitudeErrorComponents(r.A, A);
+        if (e.total > GROSS) { acc.gross++; continue; }
+        acc.ok++;
+        acc.xb.push(e.crossBoresight / T.ARCSEC);
+        acc.roll.push(e.roll / T.ARCSEC);
+        acc.z.push(e.roll / r.covariance.sigmaRoll);
+      }
+    }
+    rows.push([name, streak / N, L, K]);
+  }
+  console.log(`\n## Angular rate sweep (${N} attitudes per rate; 100 ms exposure; tracking prediction from 0.5 s with ±0.01°/s gyro error)\n`);
+  console.log('| Rate | Mean streak [px] | LIS solved | LIS gross (>0.1°) | LIS cross-bs / roll mean [″] | Track solved | Track gross | Track cross-bs / roll mean [″] | Roll err/σ median (LIS / track) |');
+  console.log('| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+  for (const [name, st, L, K] of rows) {
+    console.log(`| ${name} | ${f(st, 1)} | ${L.ok} | ${L.gross} | ${f(mean(L.xb))} / ${f(mean(L.roll))} | ${K.ok} | ${K.gross} | ${f(mean(K.xb))} / ${f(mean(K.roll))} | ${f(pct(L.z, 0.5))} / ${f(pct(K.z, 0.5))} |`);
+  }
 }

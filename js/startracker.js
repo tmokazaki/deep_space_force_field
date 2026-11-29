@@ -140,6 +140,28 @@
     };
   }
 
+  /** Rotation matrix for rotation vector theta (axis * angle, rad), Rodrigues formula. */
+  function rotationMatrix(theta) {
+    const ang = norm(theta);
+    if (ang < 1e-15) return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    const [x, y, z] = theta.map((t) => t / ang);
+    const c = Math.cos(ang), s = Math.sin(ang), C = 1 - c;
+    return [
+      [c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+      [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+      [z * x * C - y * s, z * y * C + x * s, c + z * z * C]
+    ];
+  }
+
+  /**
+   * Attitude after rotating for dt seconds at constant body angular rate
+   * omega (rad/s, body frame). Inertial vectors seen from a body rotating
+   * at omega obey db/dt = -omega x b, so A(t) = R(-omega t) A(0).
+   */
+  function propagateAttitude(A, omega, dt) {
+    return matMul(rotationMatrix(omega.map((w) => -w * dt)), A);
+  }
+
   /* ---------------------------------------------------------------------
      Catalog
      --------------------------------------------------------------------- */
@@ -292,25 +314,36 @@
    * Renders a noisy sensor frame (Float32Array of electrons, row-major).
    * The PSF is integrated exactly over each pixel (erf differences) so the
    * rendered light distribution has no sampling bias.
+   *
+   * Motion blur: if motion.omega (body angular rate, rad/s) is non-zero, the
+   * attitude A is taken as the attitude at MID-exposure and every star is
+   * rendered as a streak by summing the PSF at K sub-exposure positions
+   * t in (-T/2, T/2), with K chosen so successive positions are <= 0.25 px
+   * apart (the sum is then indistinguishable from the continuous streak).
    */
-  function renderImage(cat, cam, A, rng = makeRng(1)) {
+  function renderImage(cat, cam, A, rng = makeRng(1), motion = {}) {
     const W = cam.width, H = cam.height;
     const img = new Float32Array(W * H);
     const sig = cam.psfSigma;
     const rad = Math.ceil(sig * 4);
     const k = 1 / (Math.SQRT2 * sig);
-    const stars = starsInView(cat, cam, A, rad);
+    const omega = motion.omega || [0, 0, 0];
+    const T = cam.exposure;
+    const rate = norm(omega);
+    // Upper bound of the image-plane travel of any star during the exposure.
+    const fov = fovRadius(cam);
+    const maxTravelPx = rate * T * cam.focalPx / Math.pow(Math.cos(fov), 2);
+    const stars = starsInView(cat, cam, A, rad + maxTravelPx);
 
-    const ex = new Float64Array(2 * rad + 2);
-    const ey = new Float64Array(2 * rad + 2);
-    for (const s of stars) {
-      const flux = cam.zeroPointFlux * Math.pow(10, -0.4 * s.mag) * cam.exposure;
-      const i0 = Math.floor(s.u) - rad;
-      const j0 = Math.floor(s.v) - rad;
-      const n = 2 * rad + 1;
+    const n = 2 * rad + 1;
+    const ex = new Float64Array(n + 1);
+    const ey = new Float64Array(n + 1);
+    const deposit = (u, v, flux) => {
+      const i0 = Math.floor(u) - rad;
+      const j0 = Math.floor(v) - rad;
       for (let t = 0; t <= n; t++) {
-        ex[t] = erf((i0 + t - s.u) * k);
-        ey[t] = erf((j0 + t - s.v) * k);
+        ex[t] = erf((i0 + t - u) * k);
+        ey[t] = erf((j0 + t - v) * k);
       }
       for (let jj = 0; jj < n; jj++) {
         const j = j0 + jj;
@@ -321,6 +354,24 @@
           if (i < 0 || i >= W) continue;
           img[j * W + i] += flux * fy * 0.5 * (ex[ii + 1] - ex[ii]);
         }
+      }
+    };
+
+    const A0 = rate > 0 ? propagateAttitude(A, omega, -T / 2) : A;
+    const A1 = rate > 0 ? propagateAttitude(A, omega, T / 2) : A;
+    for (const s of stars) {
+      const flux = cam.zeroPointFlux * Math.pow(10, -0.4 * s.mag) * cam.exposure;
+      if (rate === 0) { deposit(s.u, s.v, flux); s.streakPx = 0; continue; }
+      const r = catVec(cat, s.index);
+      const p0 = project(cam, matVec(A0, r));
+      const p1 = project(cam, matVec(A1, r));
+      const len = p0 && p1 ? Math.hypot(p1.u - p0.u, p1.v - p0.v) : 0;
+      s.streakPx = len;
+      const K = Math.max(1, Math.ceil(len / 0.25));
+      for (let q = 0; q < K; q++) {
+        const t = T * ((q + 0.5) / K - 0.5);
+        const p = project(cam, matVec(propagateAttitude(A, omega, t), r));
+        if (p) deposit(p.u, p.v, flux / K);
       }
     }
 
@@ -355,6 +406,17 @@
    * each blob's peak. Blobs smaller than minPixels (hot pixels, cosmic rays)
    * are rejected.
    */
+  /** Robust background (median) and noise (1.4826 MAD) from a ~20k pixel subsample. */
+  function estimateBackground(img) {
+    const sample = [];
+    const stepS = Math.max(1, Math.floor(img.length / 20000));
+    for (let p = 0; p < img.length; p += stepS) sample.push(img[p]);
+    sample.sort((a, b) => a - b);
+    const background = sample[sample.length >> 1];
+    const dev = sample.map((v) => Math.abs(v - background)).sort((a, b) => a - b);
+    return { background, noise: Math.max(1e-6, 1.4826 * dev[dev.length >> 1]) };
+  }
+
   function detectStars(input, W, H, opts = {}) {
     // Work on a copy so the caller's frame (e.g. for display) is untouched.
     let img = opts.inPlace ? input : Float32Array.from(input);
@@ -363,14 +425,21 @@
     const maxStars = opts.maxStars ?? 30;
     const win = opts.window ?? 3;
     const edgeMargin = opts.edgeMargin ?? win + 1;
+    // Saturation level: given by the caller, or inferred from the frame
+    // (clipped pixels all hold exactly the full-well value, so a maximum
+    // shared by >= 2 pixels is the saturation level).
+    let saturationLevel = opts.saturationLevel;
+    if (saturationLevel === undefined) {
+      let mx = -Infinity, cnt = 0;
+      for (let p = 0; p < input.length; p++) {
+        const v = input[p];
+        if (v > mx) { mx = v; cnt = 1; } else if (v === mx) cnt++;
+      }
+      saturationLevel = cnt >= 2 ? mx : Infinity;
+    }
+    const saturatedSigmaPx = opts.saturatedSigmaPx ?? 0.15;
 
-    const sample = [];
-    const stepS = Math.max(1, Math.floor(img.length / 20000));
-    for (let p = 0; p < img.length; p += stepS) sample.push(img[p]);
-    sample.sort((a, b) => a - b);
-    const median = sample[sample.length >> 1];
-    const dev = sample.map((v) => Math.abs(v - median)).sort((a, b) => a - b);
-    const sigma = Math.max(1e-6, 1.4826 * dev[dev.length >> 1]);
+    const { background: median, noise: sigma } = estimateBackground(img);
     const thr = median + kSigma * sigma;
 
     // Hot pixel / cosmic-ray suppression: a pixel far brighter than all 8
@@ -406,6 +475,8 @@
     for (let p = 0; p < img.length; p++) {
       if (visited[p] || img[p] <= thr) continue;
       let sp = 0, count = 0, peak = p, flux = 0;
+      let minX = W, maxX = -1, minY = H, maxY = -1;
+      let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
       stack[sp++] = p;
       visited[p] = 1;
       while (sp > 0) {
@@ -414,6 +485,9 @@
         flux += img[q] - median;
         if (img[q] > img[peak]) peak = q;
         const qx = q % W, qy = (q - qx) / W;
+        if (qx < minX) minX = qx; if (qx > maxX) maxX = qx;
+        if (qy < minY) minY = qy; if (qy > maxY) maxY = qy;
+        sx += qx; sy += qy; sxx += qx * qx; syy += qy * qy; sxy += qx * qy;
         for (let dy = -1; dy <= 1; dy++) {
           const ny = qy + dy;
           if (ny < 0 || ny >= H) continue;
@@ -426,29 +500,93 @@
         }
       }
       if (count < minPixels) continue;
-      blobs.push({ peak, flux, pixels: count });
+      // Streak length from the second moments of the blob's pixel set: a
+      // line of length L blurred by the PSF has variance L^2/12 + s^2 along
+      // the line and s^2 across it, so L ~ sqrt(12 (l1 - l2)) with l1 >= l2
+      // the eigenvalues. Round spots give ~0 however bright (large) they
+      // are, and the estimate does not depend on the streak direction.
+      const mx = sx / count, my = sy / count;
+      const cxx = sxx / count - mx * mx, cyy = syy / count - my * my, cxy = sxy / count - mx * my;
+      const dl = Math.sqrt(Math.max(0, (cxx - cyy) * (cxx - cyy) + 4 * cxy * cxy)); // l1 - l2
+      blobs.push({ peak, flux, pixels: count, minX, maxX, minY, maxY, lengthPx: Math.sqrt(12 * dl) });
     }
 
     blobs.sort((a, b) => b.flux - a.flux);
+
+    // Streak-fragment rejection. Under motion blur a faint streak can drop
+    // below the threshold part-way and break into short fragments whose
+    // centroids sit several pixels from the star's mid-exposure position.
+    // Worse, the fragments of different stars can be displaced the same way,
+    // so together they form a translated copy of the true pattern that
+    // identifies "correctly" but yields an attitude off by the displacement
+    // (observed: 0.2 deg at 6 deg/s). Bright stars always show the full
+    // streak, so their median above-threshold length estimates the streak
+    // length of this frame; when that is clearly elongated, blobs shorter
+    // than fragmentRatio of it are not used.
+    let streakPx = 0;
+    const bright = blobs.slice(0, 5).map((b) => b.lengthPx).sort((a, b) => a - b);
+    if (bright.length >= 3) streakPx = bright[bright.length >> 1];
+    const fragmentRatio = opts.fragmentRatio ?? 0.6;
+    const streakFilter = streakPx > 2 * win;
+    const usable = streakFilter ? blobs.filter((b) => b.lengthPx >= fragmentRatio * streakPx) : blobs;
+
     const out = [];
-    for (const b of blobs.slice(0, maxStars)) {
+    for (const b of usable.slice(0, maxStars)) {
       const px = b.peak % W, py = (b.peak - px) / W;
+      // Centroid window: (2*win+1)^2 around the peak, grown to cover the
+      // whole blob (+1 px) so motion-blurred streaks are measured in full.
+      // (A wider margin was tested and is worse: it adds more background
+      // noise than it recovers streak-end flux.) For compact spots this is
+      // exactly the 7x7 peak window.
+      const m = 1;
+      const x0 = Math.min(px - win, b.minX - m), x1 = Math.max(px + win, b.maxX + m);
+      const y0 = Math.min(py - win, b.minY - m), y1 = Math.max(py + win, b.maxY + m);
       // Spots whose centroid window is cut by the detector edge have a
       // truncated PSF and a biased centroid (pulled inward by up to ~0.5 px),
       // so they are not used, as on real trackers.
-      if (px < edgeMargin || py < edgeMargin || px >= W - edgeMargin || py >= H - edgeMargin) continue;
+      const pad = edgeMargin - win;
+      if (x0 < pad || y0 < pad || x1 > W - 1 - pad || y1 > H - 1 - pad) continue;
       let sw = 0, su = 0, sv = 0;
-      for (let y = Math.max(0, py - win); y <= Math.min(H - 1, py + win); y++) {
-        for (let x = Math.max(0, px - win); x <= Math.min(W - 1, px + win); x++) {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
           const w = img[y * W + x] - median;
           if (w <= 0) continue;
           sw += w; su += w * (x + 0.5); sv += w * (y + 0.5);
         }
       }
       if (sw <= 0) continue;
-      out.push({ u: su / sw, v: sv / sw, flux: b.flux, pixels: b.pixels });
+      const u = su / sw, v = sv / sw;
+      // Centroid uncertainty by error propagation: each pixel contributes
+      // variance (background/read noise + its own shot noise) times its
+      // squared lever arm to the weighted mean. Streaks get a large
+      // along-track sigma because their light is spread over many noisy
+      // pixels; saturated spots get a floor because their flat cores bias
+      // the centroid beyond what photon statistics predict.
+      const nv = sigma * sigma;
+      let vu = 0, vv = 0, peakVal = 0;
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const val = img[y * W + x];
+          if (val > peakVal) peakVal = val;
+          const w = val - median;
+          if (w <= 0) continue;
+          const pv = nv + w;
+          vu += pv * (x + 0.5 - u) ** 2;
+          vv += pv * (y + 0.5 - v) ** 2;
+        }
+      }
+      let sigmaPx = Math.sqrt((vu + vv) / (2 * sw * sw));
+      const saturated = peakVal >= 0.98 * saturationLevel;
+      if (saturated) sigmaPx = Math.max(sigmaPx, saturatedSigmaPx);
+      out.push({
+        u, v, flux: b.flux, pixels: b.pixels, sigmaPx, saturated,
+        lengthPx: b.lengthPx
+      });
     }
-    return { stars: out, background: median, noise: sigma, threshold: thr, hotPixelsRemoved: cleaned };
+    return {
+      stars: out, background: median, noise: sigma, threshold: thr, hotPixelsRemoved: cleaned,
+      streakPx, fragmentsRejected: blobs.length - usable.length
+    };
   }
 
   /* ---------------------------------------------------------------------
@@ -619,6 +757,7 @@
     const acceptMatches = Math.max(minMatches, opts.acceptMatches ?? 5);
 
     const body = detections.map((d) => unproject(cam, d.u, d.v));
+    body.sigmaPx = detections.map((d) => d.sigmaPx ?? DEFAULT_SIGMA_PX);
     const nCat = cat.count;
     const result = { ok: false, matches: [], hypothesesTested: 0, trianglesTried: 0 };
     if (detections.length < 3) { result.reason = 'too few stars'; return result; }
@@ -631,29 +770,8 @@
     tris.sort((p, q) => (p[0] + p[1] + p[2]) - (q[0] + q[1] + q[2]) || p[2] - q[2]);
 
     let best = null;
-    const fovR = fovRadius(cam) + 0.01;
 
-    const verify = (A) => {
-      // Project catalog stars inside the FOV and pair with detections.
-      const matches = [];
-      const used = new Set();
-      const cand = [];
-      for (const c of coneSearch(cat, A[2], fovR)) {
-        const r = catVec(cat, c);
-        const p = project(cam, matVec(A, r));
-        if (!p || p.u < -2 || p.v < -2 || p.u > cam.width + 2 || p.v > cam.height + 2) continue;
-        cand.push({ c, u: p.u, v: p.v });
-      }
-      for (let d = 0; d < detections.length; d++) {
-        let bestC = -1, bestD = matchRadiusPx;
-        for (const p of cand) {
-          const dist = Math.hypot(p.u - detections[d].u, p.v - detections[d].v);
-          if (dist < bestD && !used.has(p.c)) { bestD = dist; bestC = p.c; }
-        }
-        if (bestC >= 0) { used.add(bestC); matches.push({ det: d, cat: bestC, residualPx: bestD }); }
-      }
-      return matches;
-    };
+    const verify = (A) => matchToPrediction(detections, cam, cat, A, matchRadiusPx);
 
     for (const [i, j, k] of tris) {
       result.trianglesTried++;
@@ -708,8 +826,213 @@
   }
 
   /**
+   * Pairs detections with catalog stars projected through attitude A:
+   * each detection takes its nearest not-yet-used projected star within
+   * max(radiusPx, sigmaScale * sigma_i), capped at maxRadiusPx. The
+   * per-star term widens the gate only for poorly measured detections
+   * (long, faint streaks), so compact stars keep the tight 1.5 px gate that
+   * makes chance coincidences negligible. Used for hypothesis verification
+   * (lost-in-space) and for tracking-mode association.
+   */
+  /** Centroid sigma assumed for detections that carry no estimate (e.g. tests). */
+  const DEFAULT_SIGMA_PX = 0.05;
+
+  /**
+   * Calibration of the photon-noise centroid sigma for the attitude
+   * covariance: the propagated sigma ignores PSF/window truncation,
+   * background-estimate error and blends, and under-predicts the measured
+   * centroid scatter by about this factor (tools/benchmark_star_tracker.js).
+   */
+  const SIGMA_INFLATION = 1.2;
+
+  /**
+   * Attitude error covariance (QUEST / Shuster): for unit body vectors b_i
+   * with angular measurement sigmas s_i (rad),
+   *   P = ( sum_i (I - b_i b_i^T) / s_i^2 )^-1
+   * expressed in the body frame (small-angle error vector [tx, ty, tz]).
+   * Returns P plus the 1-sigma cross-boresight (about X and Y) and roll
+   * (about Z, the boresight) uncertainties in radians.
+   */
+  function attitudeCovariance(bodyVecs, sigmas) {
+    const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let i = 0; i < bodyVecs.length; i++) {
+      const b = bodyVecs[i], w = 1 / (sigmas[i] * sigmas[i]);
+      for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) M[r][c] += w * ((r === c ? 1 : 0) - b[r] * b[c]);
+    }
+    const [a, bb, c] = M[0], [d, e, f] = M[1], [g, h, k] = M[2];
+    const det = a * (e * k - f * h) - bb * (d * k - f * g) + c * (d * h - e * g);
+    const P = [
+      [(e * k - f * h) / det, (c * h - bb * k) / det, (bb * f - c * e) / det],
+      [(f * g - d * k) / det, (a * k - c * g) / det, (c * d - a * f) / det],
+      [(d * h - e * g) / det, (bb * g - a * h) / det, (a * e - bb * d) / det]
+    ];
+    return {
+      P,
+      sigmaCrossBoresight: Math.sqrt(P[0][0] + P[1][1]),
+      sigmaRoll: Math.sqrt(P[2][2])
+    };
+  }
+
+  function matchToPrediction(detections, cam, cat, A, radiusPx, sigmaScale = 4, maxRadiusPx = 6) {
+    const matches = [];
+    const used = new Set();
+    const cand = [];
+    for (const c of coneSearch(cat, A[2], fovRadius(cam) + 0.01)) {
+      const p = project(cam, matVec(A, catVec(cat, c)));
+      if (!p || p.u < -2 || p.v < -2 || p.u > cam.width + 2 || p.v > cam.height + 2) continue;
+      cand.push({ c, u: p.u, v: p.v });
+    }
+    for (let d = 0; d < detections.length; d++) {
+      const sig = detections[d].sigmaPx ?? DEFAULT_SIGMA_PX;
+      let bestC = -1, bestD = Math.max(radiusPx, Math.min(maxRadiusPx, sigmaScale * sig));
+      for (const p of cand) {
+        const dist = Math.hypot(p.u - detections[d].u, p.v - detections[d].v);
+        if (dist < bestD && !used.has(p.c)) { bestD = dist; bestC = p.c; }
+      }
+      if (bestC >= 0) { used.add(bestC); matches.push({ det: d, cat: bestC, residualPx: bestD }); }
+    }
+    return matches;
+  }
+
+  /**
+   * Tracking mode (region-of-interest centroiding), as used by real star
+   * trackers once the attitude is known.
+   *
+   * Instead of searching the whole frame for blobs, the catalog stars are
+   * projected through the PREDICTED attitude Apred (the previous solution
+   * propagated with the gyro rate) and each star is measured in a small
+   * window around its predicted motion-blur streak:
+   *
+   *   - the streak end points are the projections at t = -T/2 and +T/2 using
+   *     the body rate omega, so the window always contains the whole streak;
+   *   - the centroid uses ALL window pixels, background-subtracted without
+   *     any threshold, so a faint streak that is broken into fragments (or
+   *     never crosses the blob threshold at all) is still measured with its
+   *     full flux; this is what lets tracking work at rates where
+   *     lost-in-space detection fails;
+   *   - a window is used only if its SNR >= minSnr; its centroid sigma is
+   *     propagated from the pixel noise;
+   *   - identities are known from the prediction, so there is no
+   *     combinatorial search and nothing to mis-associate.
+   *
+   * The attitude is then solved with the same weighted q-method, outlier
+   * rejection and residual check as lost-in-space (finalize). If the
+   * prediction is wrong by more than the window margin the stars fall
+   * outside their windows: too few windows pass the SNR test, or the fit is
+   * inconsistent, and tracking reports failure instead of a wrong attitude;
+   * the caller then falls back to lost-in-space identification.
+   */
+  function track(image, cam, cat, Apred, opts = {}) {
+    const W = cam.width, H = cam.height;
+    const omega = opts.omega || [0, 0, 0];
+    const T = cam.exposure;
+    const margin = opts.windowMarginPx ?? 5;
+    const refineMargin = opts.refineMarginPx ?? Math.ceil(3 * cam.psfSigma);
+    const refinePositiveOnly = opts.refinePositiveOnly ?? false;
+    const saturatedSigmaPx = opts.saturatedSigmaPx ?? 0.15;
+    const minSnr = opts.minSnr ?? 6;
+    const maxWindows = opts.maxWindows ?? 25;
+    const minMatches = opts.minMatches ?? 4;
+    const maxResidualPx = opts.maxResidualPx ?? 0.6;
+    const { background: bg, noise } = opts.background !== undefined
+      ? { background: opts.background, noise: opts.noise }
+      : estimateBackground(image);
+    const nv = noise * noise;
+    const result = { ok: false, matches: [], mode: 'track', windows: [] };
+
+    const Am = propagateAttitude(Apred, omega, -T / 2);
+    const Ap = propagateAttitude(Apred, omega, T / 2);
+    const preds = [];
+    for (const c of coneSearch(cat, Apred[2], fovRadius(cam) + 0.02)) {
+      const r = catVec(cat, c);
+      const p0 = project(cam, matVec(Am, r));
+      const p1 = project(cam, matVec(Ap, r));
+      if (!p0 || !p1) continue;
+      const x0 = Math.floor(Math.min(p0.u, p1.u) - margin), x1 = Math.ceil(Math.max(p0.u, p1.u) + margin);
+      const y0 = Math.floor(Math.min(p0.v, p1.v) - margin), y1 = Math.ceil(Math.max(p0.v, p1.v) + margin);
+      if (x0 < 1 || y0 < 1 || x1 > W - 2 || y1 > H - 2) continue; // window must lie on the detector
+      preds.push({ c, x0, x1, y0, y1, mag: cat.mag[c], du: (p1.u - p0.u) / 2, dv: (p1.v - p0.v) / 2 });
+    }
+    preds.sort((a, b) => a.mag - b.mag);
+
+    // Background-subtracted, unthresholded centroid of a window.
+    const measure = (x0, x1, y0, y1, positiveOnly = false) => {
+      let F = 0, su = 0, sv = 0, npix = 0;
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const e = image[y * W + x] - bg;
+          npix++;
+          if (positiveOnly && e <= 0) continue;
+          F += e; su += e * (x + 0.5); sv += e * (y + 0.5);
+        }
+      }
+      return { F, u: su / F, v: sv / F, npix };
+    };
+
+    const dets = [];
+    const matches = [];
+    for (const w of preds.slice(0, maxWindows)) {
+      // Stage 1: acquisition window (predicted streak + prediction margin).
+      let m = measure(w.x0, w.x1, w.y0, w.y1);
+      let win = [w.x0, w.x1, w.y0, w.y1];
+      const snr1 = m.F / Math.sqrt(m.npix * nv + Math.max(m.F, 0));
+      if (!(snr1 >= minSnr)) {
+        result.windows.push({ cat: w.c, x0: w.x0, x1: w.x1, y0: w.y0, y1: w.y1, snr: snr1 });
+        continue;
+      }
+      // Stage 2: re-centre a tight window (streak extent + refineMargin,
+      // i.e. 3 sigma of the PSF) on the measured centroid and iterate. This
+      // removes the background pixels that the prediction margin added,
+      // and makes the result independent of the prediction error.
+      for (let it = 0; it < 2; it++) {
+        const x0 = Math.floor(m.u - Math.abs(w.du) - refineMargin), x1 = Math.ceil(m.u + Math.abs(w.du) + refineMargin);
+        const y0 = Math.floor(m.v - Math.abs(w.dv) - refineMargin), y1 = Math.ceil(m.v + Math.abs(w.dv) + refineMargin);
+        if (x0 < 1 || y0 < 1 || x1 > W - 2 || y1 > H - 2) break;
+        const m2 = measure(x0, x1, y0, y1, refinePositiveOnly);
+        if (!(m2.F > 0)) break;
+        m = m2;
+        win = [x0, x1, y0, y1];
+      }
+      const snr = m.F / Math.sqrt(m.npix * nv + Math.max(m.F, 0));
+      result.windows.push({ cat: w.c, x0: win[0], x1: win[1], y0: win[2], y1: win[3], snr });
+      if (!(snr >= minSnr)) continue;
+      let vu = 0, vv = 0, peakVal = 0;
+      for (let y = win[2]; y <= win[3]; y++) {
+        for (let x = win[0]; x <= win[1]; x++) {
+          const val = image[y * W + x];
+          if (val > peakVal) peakVal = val;
+          const pv = nv + Math.max(0, val - bg);
+          vu += pv * (x + 0.5 - m.u) ** 2;
+          vv += pv * (y + 0.5 - m.v) ** 2;
+        }
+      }
+      let sigmaPx = Math.sqrt((vu + vv) / (2 * m.F * m.F));
+      // Same saturation floor as detectStars: flat saturated cores bias the
+      // centroid beyond the photon-noise estimate.
+      if (peakVal >= 0.98 * cam.fullWell) sigmaPx = Math.max(sigmaPx, saturatedSigmaPx);
+      matches.push({ det: dets.length, cat: w.c });
+      dets.push({ u: m.u, v: m.v, flux: m.F, snr, sigmaPx, window: win, cat: w.c });
+    }
+    result.detections = dets;
+    if (matches.length < minMatches) {
+      result.reason = `only ${matches.length} stars with SNR >= ${minSnr} in predicted windows`;
+      result.matches = matches;
+      return result;
+    }
+    const body = dets.map((d) => unproject(cam, d.u, d.v));
+    body.sigmaPx = dets.map((d) => d.sigmaPx);
+    return finalize({ matches, A: Apred }, result, body, cat, cam, minMatches, maxResidualPx,
+      { minInliers: Math.min(4, minMatches) });
+  }
+
+  /**
    * Refines the best hypothesis with all verified stars and checks that the
-   * final fit is consistent with centroiding noise.
+   * final fit is consistent with the centroid noise.
+   *
+   * Weighting: each star enters the q-method with weight 1/sigma_i^2, where
+   * sigma_i is the centroid uncertainty estimated by detectStars (photon and
+   * read noise, streak length, saturation floor). Faint or motion-blurred
+   * stars therefore cannot dominate the solution.
    *
    * Outliers are typically detections blended with a nearby star that is not
    * in the ID catalog, whose centroid is pulled by ~0.5-1.5 px. With only ~5
@@ -718,12 +1041,14 @@
    * other LOO fit still contains it), and with 3 attitude degrees of
    * freedom the full fit can even absorb the outlier so that no residual
    * looks large. Instead, each star is removed in turn and the star whose
-   * removal leaves the most self-consistent subset (lowest RMS of the
-   * remaining stars' residuals) is the outlier candidate; it is rejected if
-   * the attitude fitted to that subset predicts it more than rejectFloorPx
-   * (0.4 px) away. Repeated while more than minInliers stars remain.
-   * Genuine centroid errors are ~0.02 px (median) and rarely exceed 0.2 px,
-   * so a clean subset stands out clearly.
+   * removal leaves the most self-consistent subset (lowest normalised RMS,
+   * sqrt(mean((r_i/sigma_i)^2))) is the outlier candidate; it is rejected
+   * if the attitude fitted to that subset predicts it further away than
+   * max(rejectFloorPx, 4 sigma_i). Repeated while more than minInliers
+   * stars remain.
+   *
+   * Final check: the RMS residual must not exceed
+   * max(maxResidualPx, 3 * rms(sigma_i)).
    *
    * Identification needs minMatches (5) verified stars; once identity is
    * established the attitude may be computed from >= minInliers (4) of them.
@@ -739,37 +1064,48 @@
 
     const minInliers = opts.minInliers ?? 4;
     const rejectFloorPx = opts.rejectFloorPx ?? 0.4;
+    const sigmaInflation = opts.sigmaInflation ?? SIGMA_INFLATION;
     const pxScale = Math.atan(1 / cam.focalPx);
+    const sig = body.sigmaPx || body.map(() => DEFAULT_SIGMA_PX);
     let matches = best.matches.slice();
     const rejected = [];
 
     const fitResiduals = (ms) => {
       const bv = ms.map((m) => body[m.det]);
       const rv = ms.map((m) => catVec(cat, m.cat));
-      const sol = solveWahba(bv, rv);
+      const sol = solveWahba(bv, rv, ms.map((m) => 1 / (sig[m.det] * sig[m.det])));
       return { sol, res: rv.map((r, n) => angleBetween(matVec(sol.A, r), bv[n])) };
     };
     const rmsOf = (arr) => Math.sqrt(arr.reduce((acc, e) => acc + e * e, 0) / arr.length);
+    const normRms = (ms, res) => rmsOf(res.map((r, n) => r / (sig[ms[n].det] * pxScale)));
 
     while (matches.length > minInliers) {
-      let bestIdx = -1, bestRms = Infinity, bestSol = null;
+      let bestIdx = -1, bestScore = Infinity, bestSol = null;
       for (let n = 0; n < matches.length; n++) {
-        const sub = fitResiduals(matches.filter((_, k) => k !== n));
-        const r = rmsOf(sub.res);
-        if (r < bestRms) { bestRms = r; bestIdx = n; bestSol = sub.sol; }
+        const subset = matches.filter((_, k) => k !== n);
+        const sub = fitResiduals(subset);
+        const score = normRms(subset, sub.res);
+        if (score < bestScore) { bestScore = score; bestIdx = n; bestSol = sub.sol; }
       }
       const m = matches[bestIdx];
       const predictedOffset = angleBetween(matVec(bestSol.A, catVec(cat, m.cat)), body[m.det]);
-      if (predictedOffset <= rejectFloorPx * pxScale) break;
+      if (predictedOffset <= Math.max(rejectFloorPx, 4 * sig[m.det]) * pxScale) break;
       rejected.push({ ...m, predictedOffset });
       matches = matches.filter((_, n) => n !== bestIdx);
     }
 
     const { sol, res } = fitResiduals(matches);
     const rms = rmsOf(res);
-    if (rms > maxResidualPx * pxScale) return fail(`fit residual ${(rms / pxScale).toFixed(2)} px too large`, matches);
+    const sigRms = rmsOf(matches.map((m) => sig[m.det]));
+    if (rms > Math.max(maxResidualPx, 3 * sigRms) * pxScale) {
+      return fail(`fit residual ${(rms / pxScale).toFixed(2)} px too large`, matches);
+    }
 
-    matches.forEach((m, n) => { m.residual = res[n]; });
+    matches.forEach((m, n) => { m.residual = res[n]; m.sigmaPx = sig[m.det]; });
+    result.covariance = attitudeCovariance(
+      matches.map((m) => matVec(sol.A, catVec(cat, m.cat))),
+      matches.map((m) => sigmaInflation * sig[m.det] * pxScale)
+    );
     result.ok = true;
     result.A = sol.A;
     result.q = sol.q;
@@ -794,6 +1130,8 @@
     attitudeFromPointing,
     pointingFromAttitude,
     quatToMatrix,
+    rotationMatrix,
+    propagateAttitude,
     attitudeErrorAngle,
     attitudeErrorComponents,
     buildCatalog,
@@ -810,6 +1148,11 @@
     buildPairDatabase,
     pairsInRange,
     solveWahba,
-    identify
+    attitudeCovariance,
+    SIGMA_INFLATION,
+    estimateBackground,
+    matchToPrediction,
+    identify,
+    track
   };
 });

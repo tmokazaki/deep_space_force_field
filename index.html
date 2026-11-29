@@ -608,7 +608,7 @@
     <div id="tracker-controls" style="display:none;">
       <div class="panel-title">
         <span>Star Tracker</span>
-        <span style="font-size:10px; opacity:0.7;">LOST-IN-SPACE</span>
+        <span style="font-size:10px; opacity:0.7;">LIS + TRACKING</span>
       </div>
 
       <div class="section-title">True Attitude (Boresight)</div>
@@ -652,6 +652,17 @@
         <div class="label-val"><span>ID Catalog Limit</span><span id="val-trk-mag">V &le; 5.5</span></div>
         <input type="range" id="slider-trk-mag" min="4.0" max="6.0" step="0.1" value="5.5">
       </div>
+
+      <div class="section-title">Motion &amp; Tracking</div>
+      <div class="control-row">
+        <div class="label-val"><span>Angular Rate</span><span id="val-trk-rate">0.0&deg;/s</span></div>
+        <input type="range" id="slider-trk-rate" min="0" max="10" step="0.1" value="0">
+      </div>
+      <div class="select-btn-group" id="trk-axis-group">
+        <button class="hud-btn active" data-axis="pitch" title="Rotation about the image vertical axis: stars streak horizontally">Cross-boresight</button>
+        <button class="hud-btn" data-axis="roll" title="Rotation about the boresight: stars streak along arcs">Roll</button>
+      </div>
+      <button class="action-btn" id="btn-trk-tracking">🎯 Tracking Mode (ROI): ON</button>
 
       <button class="action-btn" id="btn-trk-capture">📸 Capture &amp; Solve</button>
       <button class="action-btn" id="btn-trk-auto">🛰️ Auto Slew &amp; Track: OFF</button>
@@ -742,10 +753,13 @@
       </div>
       <canvas id="tracker-canvas" width="512" height="512"></canvas>
       <div id="trk-status" class="tracker-status">STANDBY</div>
+      <div class="telemetry-item"><span class="key">Solver</span><span class="val" id="trk-solver">&ndash;</span></div>
       <div class="telemetry-item"><span class="key">True &alpha; / &delta; / roll</span><span class="val" id="trk-true">&ndash;</span></div>
       <div class="telemetry-item"><span class="key">Est. &alpha; / &delta; / roll</span><span class="val" id="trk-est">&ndash;</span></div>
       <div class="telemetry-item"><span class="key">Cross-boresight err</span><span class="val" id="trk-err-xb">&ndash;</span></div>
       <div class="telemetry-item"><span class="key">Roll err</span><span class="val" id="trk-err-roll">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Predicted 1&sigma; (xb / roll)</span><span class="val" id="trk-sigma">&ndash;</span></div>
+      <div class="telemetry-item"><span class="key">Streak length</span><span class="val" id="trk-streak">&ndash;</span></div>
       <div class="telemetry-item"><span class="key">Stars detected / ID'd</span><span class="val" id="trk-counts">&ndash;</span></div>
       <div class="telemetry-item"><span class="key">Fit residual (rms)</span><span class="val" id="trk-resid">&ndash;</span></div>
       <div class="telemetry-item"><span class="key">Pixel scale</span><span class="val" id="trk-scale">&ndash;</span></div>

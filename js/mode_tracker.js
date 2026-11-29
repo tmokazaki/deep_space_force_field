@@ -22,8 +22,18 @@
   const state = {
     ra: 83.8, dec: -1.0, roll: 0,
     fov: 15, exposureMs: 100, readNoise: 10, hotPixels: 30, idMag: 5.5,
-    auto: false, autoTimer: 0, mcRunning: false
+    rate: 0, axis: 'pitch', tracking: true,
+    auto: false, autoTimer: 0, mcRunning: false, simTime: 0
   };
+
+  // Gyro model for the tracking prediction: rate error uniform in
+  // +-GYRO_ERR per axis (deg/s).
+  const GYRO_ERR = 0.01;
+  // Last accepted attitude estimate (for tracking) and its simulation time.
+  let lastEstimate = null;
+
+  /** Body angular rate (rad/s) from the rate slider and axis selection. */
+  const bodyRate = () => (state.axis === 'roll' ? [0, 0, state.rate] : [0, state.rate, 0]).map((x) => x * DEG);
 
   const fullCatalog = T.buildCatalog(STAR_CATALOG, 6.0);
   let idCatalog = null;
@@ -191,7 +201,7 @@
   const ctx = canvas.getContext('2d');
   const frameData = ctx.createImageData(canvas.width, canvas.height);
 
-  function drawFrame(image, cam, det, result, A) {
+  function drawFrame(image, cam, det, result, A, stars) {
     const W = cam.width, S = canvas.width, f = W / S;
     const bg = det.background;
     const k = 3 * Math.max(det.noise, 1);
@@ -225,7 +235,15 @@
     const idByDet = new Map();
     if (result) for (const m of result.matches) idByDet.set(m.det, m.cat);
     ctx.font = '600 19px ' + getComputedStyle(document.body).getPropertyValue('--font-mono');
-    det.stars.forEach((d, n) => {
+    // Tracking: show the region-of-interest windows that were measured.
+    if (result && result.mode === 'track' && result.windows) {
+      ctx.strokeStyle = 'rgba(56,189,248,0.55)';
+      ctx.lineWidth = 1;
+      for (const w of result.windows) {
+        ctx.strokeRect(w.x0 / f, w.y0 / f, (w.x1 - w.x0 + 1) / f, (w.y1 - w.y0 + 1) / f);
+      }
+    }
+    stars.forEach((d, n) => {
       const x = d.u / f, y = d.v / f;
       const identified = result && result.ok && idByDet.has(n);
       ctx.strokeStyle = identified ? '#10b981' : '#f59e0b';
@@ -269,22 +287,40 @@
     const cam = makeCam();
     const dbMs = ensureDatabase(cam);
     const A = T.attitudeFromPointing(state.ra, state.dec, state.roll);
+    const omega = bodyRate();
 
     const t0 = performance.now();
-    const { image } = T.renderImage(fullCatalog, cam, A, rng);
+    const { image, truthStars } = T.renderImage(fullCatalog, cam, A, rng, { omega });
     const t1 = performance.now();
-    const det = T.detectStars(image, cam.width, cam.height);
+    const det = T.detectStars(image, cam.width, cam.height, { saturationLevel: cam.fullWell });
     const t2 = performance.now();
-    const result = T.identify(det.stars, cam, idCatalog, pairDb);
+
+    // Tracking mode: predict from the last estimate with the (noisy) gyro
+    // rate; fall back to lost-in-space if there is no estimate or tracking
+    // fails.
+    let result = null;
+    let solver = 'LOST-IN-SPACE';
+    if (state.tracking && lastEstimate) {
+      const gyro = omega.map((w) => w + GYRO_ERR * DEG * (2 * rng() - 1));
+      const pred = T.propagateAttitude(lastEstimate.A, gyro, state.simTime - lastEstimate.time);
+      const tr = T.track(image, cam, idCatalog, pred, { omega: gyro, background: det.background, noise: det.noise });
+      if (tr.ok) { result = tr; solver = 'TRACKING (ROI)'; } else { solver = `REACQUIRE (track: ${tr.reason})`; }
+    }
+    if (!result) result = T.identify(det.stars, cam, idCatalog, pairDb);
     const t3 = performance.now();
     lastResult = result;
+    lastEstimate = result.ok ? { A: result.A, time: state.simTime } : null;
 
-    drawFrame(image, cam, det, result, A);
+    const stars = result.mode === 'track' ? result.detections : det.stars;
+    drawFrame(image, cam, det, result, A, stars);
 
     const status = $('trk-status');
+    $('trk-solver').textContent = solver;
     $('trk-true').textContent = fmtPointing({ ra: state.ra, dec: state.dec, roll: state.roll });
-    $('trk-counts').textContent = `${det.stars.length} / ${result.ok ? result.matches.length : 0}`;
+    $('trk-counts').textContent = `${stars.length} / ${result.ok ? result.matches.length : 0}`;
     $('trk-scale').textContent = `${T.pixelScaleArcsec(cam).toFixed(1)}"/px`;
+    const streak = truthStars.length ? truthStars.reduce((a, s) => a + (s.streakPx || 0), 0) / truthStars.length : 0;
+    $('trk-streak').textContent = state.rate > 0 ? `${streak.toFixed(1)} px (mean)` : 'none (static)';
     $('trk-time').textContent = `${(t1 - t0).toFixed(0)} / ${(t2 - t1).toFixed(0)} / ${(t3 - t2).toFixed(1)} ms` +
       (dbMs ? ` (+db ${dbMs.toFixed(0)})` : '');
 
@@ -299,6 +335,7 @@
       $('trk-est').textContent = fmtPointing(T.pointingFromAttitude(result.A));
       $('trk-err-xb').textContent = fmtArcsec(err.crossBoresight);
       $('trk-err-roll').textContent = fmtArcsec(err.roll);
+      $('trk-sigma').textContent = `${fmtArcsec(result.covariance.sigmaCrossBoresight)} / ${fmtArcsec(result.covariance.sigmaRoll)}`;
       $('trk-resid').textContent = `${fmtArcsec(result.residualRms)} (${(result.residualRms / ARCSEC / T.pixelScaleArcsec(cam)).toFixed(3)} px)`;
       for (const m of result.matches) {
         const c = m.cat;
@@ -308,7 +345,7 @@
     } else {
       status.className = 'tracker-status fail';
       status.textContent = `LOST · ${result.reason || 'no solution'}`;
-      for (const id of ['trk-est', 'trk-err-xb', 'trk-err-roll', 'trk-resid']) $(id).textContent = '–';
+      for (const id of ['trk-est', 'trk-err-xb', 'trk-err-roll', 'trk-resid', 'trk-sigma']) $(id).textContent = '–';
     }
     idMarkerGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     idMarkerGeo.computeBoundingSphere();
@@ -336,14 +373,24 @@
     };
     const mean = (arr) => arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
 
+    const omega = bodyRate();
+    const trk = { solved: 0, xb: [], roll: [] };
     const step = () => {
       for (let k = 0; k < 4 && n < N; k++, n++) {
         const A = T.attitudeFromPointing(mcRng() * 360, Math.asin(2 * mcRng() - 1) / DEG, mcRng() * 360);
-        const { image } = T.renderImage(fullCatalog, cam, A, mcRng);
-        const det = T.detectStars(image, cam.width, cam.height);
+        const { image } = T.renderImage(fullCatalog, cam, A, mcRng, { omega });
+        const det = T.detectStars(image, cam.width, cam.height, { saturationLevel: cam.fullWell });
         const t = performance.now();
         const r = T.identify(det.stars, cam, idCatalog, pairDb);
         stats.idMs.push(performance.now() - t);
+        // Tracking from a gyro-propagated prediction (0.5 s, +-0.01 deg/s).
+        const gyro = omega.map((w) => w + GYRO_ERR * DEG * (2 * mcRng() - 1));
+        const pred = T.propagateAttitude(T.propagateAttitude(A, omega, -0.5), gyro, 0.5);
+        const tr = T.track(image, cam, idCatalog, pred, { omega: gyro, background: det.background, noise: det.noise });
+        if (tr.ok) {
+          const e = T.attitudeErrorComponents(tr.A, A);
+          if (e.total <= 60 * ARCSEC) { trk.solved++; trk.xb.push(e.crossBoresight / ARCSEC); trk.roll.push(e.roll / ARCSEC); }
+        }
         if (!r.ok) { stats.lost++; continue; }
         const e = T.attitudeErrorComponents(r.A, A);
         if (e.total > 60 * ARCSEC) { stats.wrong++; continue; }
@@ -354,11 +401,12 @@
       $('trk-mc').textContent = `Running… ${n}/${N}`;
       if (n < N) { setTimeout(step, 0); return; }
       $('trk-mc').innerHTML =
-        `Success: <b style="color:var(--success)">${stats.solved}%</b> · lost ${stats.lost} · false ${stats.wrong}<br>` +
-        `Cross-boresight: mean ${mean(stats.xb).toFixed(2)}" · p95 ${pct(stats.xb, 0.95).toFixed(2)}"<br>` +
-        `Roll: mean ${mean(stats.roll).toFixed(2)}" · p95 ${pct(stats.roll, 0.95).toFixed(2)}"<br>` +
+        `<b>Lost-in-space</b>: <b style="color:var(--success)">${stats.solved}%</b> solved · lost ${stats.lost} · &gt;60″ ${stats.wrong}<br>` +
+        `&nbsp;cross-bs mean ${mean(stats.xb).toFixed(2)}″ · p95 ${pct(stats.xb, 0.95).toFixed(2)}″; roll mean ${mean(stats.roll).toFixed(2)}″ · p95 ${pct(stats.roll, 0.95).toFixed(2)}″<br>` +
+        `<b>Tracking (ROI)</b>: <b style="color:var(--success)">${trk.solved}%</b> solved (≤60″)<br>` +
+        `&nbsp;cross-bs mean ${mean(trk.xb).toFixed(2)}″; roll mean ${mean(trk.roll).toFixed(2)}″<br>` +
         `ID time: mean ${mean(stats.idMs).toFixed(1)} ms · max ${Math.max(...stats.idMs).toFixed(1)} ms<br>` +
-        `<span style="opacity:0.7">FOV ${state.fov}°, ${state.exposureMs} ms, RN ${state.readNoise} e⁻, ${state.hotPixels} hot px, V≤${state.idMag}</span>`;
+        `<span style="opacity:0.7">FOV ${state.fov}°, ${state.exposureMs} ms, RN ${state.readNoise} e⁻, ${state.hotPixels} hot px, V≤${state.idMag}, rate ${state.rate.toFixed(1)}°/s ${state.axis}</span>`;
       state.mcRunning = false;
       btn.disabled = false;
     };
@@ -376,7 +424,8 @@
     exposureMs: { id: 'slider-trk-exp', label: 'val-trk-exp', fmt: (v) => `${v} ms` },
     readNoise: { id: 'slider-trk-noise', label: 'val-trk-noise', fmt: (v) => `${v} e⁻` },
     hotPixels: { id: 'slider-trk-hot', label: 'val-trk-hot', fmt: (v) => `${v}` },
-    idMag: { id: 'slider-trk-mag', label: 'val-trk-mag', fmt: (v) => `V ≤ ${v.toFixed(1)}` }
+    idMag: { id: 'slider-trk-mag', label: 'val-trk-mag', fmt: (v) => `V ≤ ${v.toFixed(1)}` },
+    rate: { id: 'slider-trk-rate', label: 'val-trk-rate', fmt: (v) => `${v.toFixed(1)}°/s` }
   };
 
   function syncSliders() {
@@ -428,10 +477,23 @@
     });
   });
 
+  document.querySelectorAll('#trk-axis-group [data-axis]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.axis = btn.dataset.axis;
+      document.querySelectorAll('#trk-axis-group [data-axis]').forEach((b) => b.classList.toggle('active', b === btn));
+      capture();
+    });
+  });
+  $('btn-trk-tracking').addEventListener('click', () => {
+    state.tracking = !state.tracking;
+    $('btn-trk-tracking').textContent = `🎯 Tracking Mode (ROI): ${state.tracking ? 'ON' : 'OFF'}`;
+  });
+
   $('btn-trk-capture').addEventListener('click', () => { capture(); playHumSound(660, 0.12); });
   $('btn-trk-mc').addEventListener('click', runMonteCarlo);
   $('btn-trk-auto').addEventListener('click', () => {
     state.auto = !state.auto;
+    if (state.auto && state.rate === 0) { state.rate = 2; syncSliders(); } // auto mode needs motion
     const b = $('btn-trk-auto');
     b.textContent = `🛰️ Auto Slew & Track: ${state.auto ? 'ON' : 'OFF'}`;
     b.style.background = state.auto ? 'rgba(16, 185, 129, 0.2)' : '';
@@ -468,13 +530,23 @@
     },
     update(dt) {
       if (!state.auto || state.mcRunning) return;
-      const t = performance.now() / 1000;
-      state.ra = (state.ra + dt * 2.0 + 360) % 360;
-      state.dec = Math.max(-89, Math.min(89, state.dec + Math.sin(t * 0.21) * dt * 1.5));
-      state.roll = (state.roll + dt * 3.0) % 360;
+      // Simulation time advances at real time; the true attitude is
+      // propagated with the same body rate that blurs the frames and drives
+      // the gyro prediction.
+      const step = Math.min(dt, 0.1);
+      state.simTime += step;
+      const omega = bodyRate();
+      let A = T.attitudeFromPointing(state.ra, state.dec, state.roll);
+      A = T.propagateAttitude(A, omega, step);
+      const p = T.pointingFromAttitude(A);
+      if (Math.abs(p.dec) > 89) {
+        // Keep away from the poles, where RA/roll are singular.
+        p.dec = Math.sign(p.dec) * 89;
+      }
+      Object.assign(state, { ra: p.ra, dec: p.dec, roll: p.roll });
       syncSliders();
       updateRig();
-      state.autoTimer += dt;
+      state.autoTimer += step;
       if (state.autoTimer > 0.5) { state.autoTimer = 0; capture(); }
     },
     capture,

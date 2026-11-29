@@ -219,3 +219,156 @@ test('ST-12: sparse configurations never return a degraded/false attitude (> 60"
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// Motion blur and tracking mode
+// ---------------------------------------------------------------------------
+const DEGS = T.DEG; // deg -> rad
+
+test('ST-13: propagateAttitude matches the kinematics db/dt = -omega x b', () => {
+  const rng = T.makeRng(13);
+  for (let n = 0; n < 50; n++) {
+    const A = randomAttitude(rng);
+    const omega = [rng() - 0.5, rng() - 0.5, rng() - 0.5].map((x) => x * 0.2);
+    const r = T.normalize([rng() - 0.5, rng() - 0.5, rng() - 0.5]);
+    const b0 = T.matVec(A, r);
+    const h = 1e-4;
+    const b1 = T.matVec(T.propagateAttitude(A, omega, h), r);
+    const expected = T.cross(omega, b0).map((x) => -x);
+    for (let i = 0; i < 3; i++) assert.ok(Math.abs((b1[i] - b0[i]) / h - expected[i]) < 1e-5);
+    // Forward then backward returns to the start; result stays orthonormal.
+    const back = T.propagateAttitude(T.propagateAttitude(A, omega, 0.7), omega, -0.7);
+    assert.ok(T.attitudeErrorAngle(back, A) < 1e-12);
+    assert.ok(isOrthonormal(T.propagateAttitude(A, omega, 3)));
+  }
+});
+
+test('ST-14: motion-blurred streak centroids sit at the mid-exposure position', () => {
+  const cat = T.buildCatalog(DATA);
+  const cam = T.makeCamera({ fovDeg: 15, hotPixels: 0 });
+  const rng = T.makeRng(14);
+  const du = [];
+  let streak = 0;
+  for (let n = 0; n < 15; n++) {
+    const A = randomAttitude(rng);
+    const { image, truthStars } = T.renderImage(cat, cam, A, rng, { omega: [0, 1 * DEGS, 0] });
+    streak = Math.max(streak, ...truthStars.map((s) => s.streakPx));
+    const det = T.detectStars(image, cam.width, cam.height);
+    for (const d of det.stars.slice(0, 8)) {
+      let best = null, bd = 2;
+      for (const s of truthStars) { const e = Math.hypot(s.u - d.u, s.v - d.v); if (e < bd) { bd = e; best = s; } }
+      if (best) du.push(d.u - best.u);
+    }
+  }
+  assert.ok(streak > 6 && streak < 8, `streak length ${streak} px at 1 deg/s`);
+  const mean = du.reduce((a, b) => a + b, 0) / du.length;
+  const med = du.map(Math.abs).sort((a, b) => a - b)[du.length >> 1];
+  assert.ok(Math.abs(mean) < 0.02, `along-track bias ${mean} px`);
+  assert.ok(med < 0.1, `median |error| ${med} px`);
+});
+
+test('ST-15: tracking mode recovers the attitude from a perturbed prediction and rejects a wrong one', () => {
+  const sky = T.buildCatalog(DATA, 6.0);
+  const idCat = T.buildCatalog(DATA, 5.5);
+  const cam = T.makeCamera({ fovDeg: 15, hotPixels: 30 });
+  const rng = T.makeRng(15);
+  for (let n = 0; n < 20; n++) {
+    const A = randomAttitude(rng);
+    const { image } = T.renderImage(sky, cam, A, rng);
+    // Prediction off by 0.05 deg about a random axis (~3.4 px): must converge.
+    const axis = T.normalize([rng() - 0.5, rng() - 0.5, rng() - 0.5]);
+    const near = T.matMul(T.rotationMatrix(axis.map((x) => x * 0.05 * DEGS)), A);
+    const t = T.track(image, cam, idCat, near);
+    assert.ok(t.ok, `n=${n}: ${t.reason}`);
+    assert.ok(T.attitudeErrorAngle(t.A, A) < 20 * ARCSEC, `n=${n}: ${T.attitudeErrorAngle(t.A, A) / ARCSEC}"`);
+    // Prediction off by 1 deg: stars are outside their windows -> must not
+    // return a (wrong) attitude.
+    const far = T.matMul(T.rotationMatrix(axis.map((x) => x * 1.0 * DEGS)), A);
+    const f = T.track(image, cam, idCat, far);
+    if (f.ok) assert.ok(T.attitudeErrorAngle(f.A, A) < 60 * ARCSEC, 'wrong prior produced a wrong attitude');
+  }
+});
+
+test('ST-16: tracking extends the usable angular rate beyond lost-in-space', () => {
+  const sky = T.buildCatalog(DATA, 6.0);
+  const idCat = T.buildCatalog(DATA, 5.5);
+  const cam = T.makeCamera({ fovDeg: 15, hotPixels: 30 });
+  const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(cam));
+  const rng = T.makeRng(16);
+  const omega = [0, 6 * DEGS, 0]; // 6 deg/s cross-boresight: ~41 px streaks
+  let lis = 0, trk = 0;
+  const N = 30;
+  for (let n = 0; n < N; n++) {
+    const A = randomAttitude(rng);
+    const { image } = T.renderImage(sky, cam, A, rng, { omega });
+    const det = T.detectStars(image, cam.width, cam.height);
+    const l = T.identify(det.stars, cam, idCat, db);
+    if (l.ok) {
+      lis++;
+      assert.ok(T.attitudeErrorAngle(l.A, A) < 0.1 * DEGS, 'lost-in-space misidentification');
+    }
+    // Gyro-propagated prediction: previous attitude 0.5 s earlier, rate error 0.01 deg/s.
+    const gyro = omega.map((w) => w + 0.01 * DEGS * (2 * rng() - 1));
+    const pred = T.propagateAttitude(T.propagateAttitude(A, omega, -0.5), gyro, 0.5);
+    const t = T.track(image, cam, idCat, pred, { omega: gyro });
+    if (t.ok) {
+      trk++;
+      assert.ok(T.attitudeErrorAngle(t.A, A) < 0.1 * DEGS, 'tracking misidentification');
+      for (const m of t.matches) {
+        const d = t.detections[m.det];
+        const p = T.project(cam, T.matVec(A, [idCat.vec[m.cat * 3], idCat.vec[m.cat * 3 + 1], idCat.vec[m.cat * 3 + 2]]));
+        assert.ok(Math.hypot(p.u - d.u, p.v - d.v) < 5, 'window measured the wrong star');
+      }
+    }
+  }
+  assert.ok(trk >= 0.95 * N, `tracking solved ${trk}/${N}`);
+  assert.ok(trk > lis, `tracking (${trk}) should beat lost-in-space (${lis}) at 6 deg/s`);
+});
+
+test('ST-17: closed-loop tracking sequence does not drift', () => {
+  const sky = T.buildCatalog(DATA, 6.0);
+  const idCat = T.buildCatalog(DATA, 5.5);
+  const cam = T.makeCamera({ fovDeg: 15, hotPixels: 30 });
+  const rng = T.makeRng(17);
+  const omega = [0.5 * DEGS, 2 * DEGS, 1 * DEGS];
+  const dt = 0.5;
+  let A = randomAttitude(rng);
+  let est = A; // acquired
+  for (let k = 0; k < 20; k++) {
+    A = T.propagateAttitude(A, omega, dt);
+    const gyro = omega.map((w) => w + 0.01 * DEGS * (2 * rng() - 1));
+    const pred = T.propagateAttitude(est, gyro, dt);
+    const { image } = T.renderImage(sky, cam, A, rng, { omega });
+    const t = T.track(image, cam, idCat, pred, { omega: gyro });
+    assert.ok(t.ok, `frame ${k}: ${t.reason}`);
+    const e = T.attitudeErrorAngle(t.A, A);
+    assert.ok(e < 30 * ARCSEC, `frame ${k}: ${(e / ARCSEC).toFixed(1)}"`);
+    est = t.A; // next prediction starts from this estimate
+  }
+});
+
+test('ST-18: reported attitude covariance is consistent with the actual errors', () => {
+  const sky = T.buildCatalog(DATA, 6.0);
+  const idCat = T.buildCatalog(DATA, 5.5);
+  const cam = T.makeCamera({ fovDeg: 15, hotPixels: 30 });
+  const db = T.buildPairDatabase(idCat, 2 * T.fovRadius(cam));
+  const rng = T.makeRng(18);
+  const zRoll = [], zXb = [];
+  for (let n = 0; n < 60; n++) {
+    const A = randomAttitude(rng);
+    const omega = [0, (n % 3) * DEGS, 0]; // 0, 1 and 2 deg/s
+    const { image } = T.renderImage(sky, cam, A, rng, { omega });
+    const r = T.identify(T.detectStars(image, cam.width, cam.height).stars, cam, idCat, db);
+    if (!r.ok) continue;
+    const e = T.attitudeErrorComponents(r.A, A);
+    assert.ok(r.covariance.sigmaRoll > r.covariance.sigmaCrossBoresight, 'roll must be the weak axis');
+    zRoll.push(e.roll / r.covariance.sigmaRoll);
+    zXb.push(e.crossBoresight / r.covariance.sigmaCrossBoresight);
+  }
+  const med = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+  const frac3 = (a) => a.filter((z) => z > 3).length / a.length;
+  // Half-normal median is 0.67; Rayleigh/sqrt(2) median is 0.83.
+  assert.ok(med(zRoll) > 0.35 && med(zRoll) < 1.0, `roll error/sigma median ${med(zRoll)}`);
+  assert.ok(med(zXb) > 0.4 && med(zXb) < 1.2, `cross-boresight error/sigma median ${med(zXb)}`);
+  assert.ok(frac3(zRoll) <= 0.05 && frac3(zXb) <= 0.05, 'too many > 3 sigma errors');
+});
