@@ -1,0 +1,9 @@
+{
+  "name": "deep-space-force-field",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CRTBP gravitational potential field and sci-fi force field visualizer",
+  "scripts": {
+    "test": "node --test"
+  }
+}

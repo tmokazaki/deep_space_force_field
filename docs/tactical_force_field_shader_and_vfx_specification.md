@@ -3,7 +3,7 @@
 
 **Document Version:** 1.0  
 **Target System:** Real-Time WebGL Deflector Force Field & Impact Simulation Engine  
-**Core Implementation:** [`deep_space_force_field/index.html`](file:///Users/tomohiko/work/deep_space_force_field/index.html)
+**Core Implementation:** [`index.html`](../index.html)
 
 ---
 
